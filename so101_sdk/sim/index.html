@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SO-101 follower</title>
+<style>
+  body { margin: 0; background: #202832; color: #edf5ff; font: 13px system-ui; }
+  canvas { display: block; width: 100vw; height: 100vh; touch-action: none; }
+  output { position: fixed; bottom: 16px; left: 16px; padding: 6px 12px;
+           background: #0e1824dc; border-radius: 7px; pointer-events: none; }
+</style>
+<script type="importmap">
+{"imports":{"three":"/node_modules/three/build/three.module.js","three/":"/node_modules/three/"}}
+</script>
+<canvas aria-label="SO-101 arm, drag to orbit and scroll to zoom"></canvas>
+<output>Loading SO-101…</output>
+<script type="module" src="/viewer.js"></script>
+</html>

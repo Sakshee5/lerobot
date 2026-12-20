@@ -1,0 +1,12 @@
+# Hardware is opt-in. See the SDK README before changing the arm type.
+arm:
+  type: simulated
+
+camera:
+  type: webcam
+
+microphone:
+  sample_rate: 48000
+
+speaker:
+  sample_rate: 48000

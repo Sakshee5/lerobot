@@ -1,0 +1,30 @@
+[build-system]
+requires = ["setuptools>=70"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "so101-sdk"
+version = "0.1.0"
+requires-python = ">=3.10"
+description = "SO-101 motion, simulation, LeRobot backend and behavior controller adapter"
+dependencies = [
+    "pyyaml>=6.0,<7",
+    "numpy>=1.26.4,<2.6",
+    "opencv-python-headless==4.11.0.86",
+    "sounddevice>=0.5,<1",
+    "cv2-enumerate-cameras>=1.4,<2; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+hardware = ["lerobot[feetech]==0.7.2; python_version >= '3.12'"]
+
+[project.scripts]
+robot = "so101_sdk.adapter.service:main"
+
+[tool.setuptools]
+packages = ["so101_sdk", "so101_sdk.adapter", "so101_sdk.backends", "so101_sdk.laptop", "so101_sdk.sim"]
+package-dir = { so101_sdk = "." }
+
+[tool.setuptools.package-data]
+"so101_sdk.adapter" = ["profiles/so101/laptop.yaml"]
+"so101_sdk.sim" = ["index.html", "viewer.js", "package*.json"]

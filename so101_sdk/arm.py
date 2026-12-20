@@ -1,0 +1,111 @@
+"""Expressive SO-101 arm API shared by simulation and calibrated followers."""
+
+from collections.abc import Callable
+from dataclasses import asdict
+from threading import RLock
+from time import monotonic
+
+from .backends import Backend
+from .backends.simulation import Simulation
+from .motions import JOINTS, NEUTRAL, Pose
+from .playback import Playback
+
+
+class Arm:
+    """Run one expressive motion at a time."""
+
+    def __init__(self, clock: Callable[[], float] = monotonic, *, backend: Backend | None = None):
+        """Use simulation unless a follower backend is supplied."""
+        self.clock = clock
+        self.backend = Simulation() if backend is None else backend
+        self.simulated = self.backend.simulated
+        self.lock = RLock()
+        self.active: Playback | None = None
+        self.resting = False
+        self._fault = False
+
+    def set_rest(self, enabled: bool) -> None:
+        """Stop active playback on entry and restrict motion to rest transitions."""
+        with self.lock:
+            if enabled:
+                self.stop()
+            self.resting = enabled
+
+    def _at(self, pose: Pose, target: Pose) -> bool:
+        tolerance = 1e-8 if self.simulated else 1.0
+        return all(abs(getattr(pose, key) - getattr(target, key)) <= tolerance for key in JOINTS)
+
+    def _advance(self) -> None:
+        """Advance one sample under the arm lock. Only poll() drives physical motion."""
+        motion = self.active
+        if motion is None:
+            return
+        now = self.clock()
+        target, final = motion.sample(now)
+        try:
+            if not self.simulated:
+                if final and now > motion.since + motion.duration + 2.0:
+                    raise TimeoutError("Follower did not reach the final pose in time")
+                self.backend.read()  # Reject invalid feedback before sending a target.
+            self.backend.move(target)
+            if final and self._at(self.backend.read(), target):
+                motion.status = "completed"
+                self.active = None
+        except Exception:
+            self.active = None
+            motion.status = "failed"
+            self._fault = True
+            try:
+                self.backend.hold()
+            except Exception as hold_error:
+                raise RuntimeError(
+                    "Arm motion failed and position hold could not be confirmed"
+                ) from hold_error
+            raise
+
+    def start(self, name: str, arguments: dict | None = None) -> Playback:
+        """Check all keyframes against the joint ranges before activating playback."""
+        with self.lock:
+            if self._fault:
+                raise RuntimeError("Arm faulted, reopen the session")
+            if self.resting and name not in ("droop", "neutral"):
+                raise RuntimeError("Arm is resting")
+            if self.simulated:
+                self._advance()
+            if self.active:
+                raise RuntimeError("Arm motion is busy")
+            if arguments is not None and not isinstance(arguments, dict):
+                raise ValueError("Unknown operation or invalid arguments")
+            start = self.backend.read()
+            motion = Playback(self, name, arguments or {}, start, self.clock())
+            # Reject the entire path before issuing the first command.
+            for _, pose in motion.path:
+                self.backend.action(pose)
+            self.active = motion
+            return motion
+
+    def latest_state(self) -> tuple[float, dict]:
+        """Read model angles, neutral posture and current motion without driving hardware."""
+        with self.lock:
+            if self.simulated:
+                self._advance()
+            pose = self.backend.read()
+            return self.clock(), {
+                "joints_deg": asdict(pose),
+                "is_neutral": self._at(pose, NEUTRAL),
+                "motion": self.active.name if self.active else None,
+            }
+
+    def stop(self) -> None:
+        """Cancel the current motion and request a hold at the measured pose."""
+        with self.lock:
+            if self.simulated:
+                self._advance()
+            if self.active:
+                self.active.status = "cancelled"
+                self.active = None
+                try:
+                    self.backend.hold()
+                except Exception:
+                    self._fault = True
+                    raise
