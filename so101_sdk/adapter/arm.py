@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from threading import Lock
 
 from ..arm import Arm
 from ..motions import GESTURES, IMAGE_MOTIONS
@@ -17,6 +18,9 @@ INPUTS = {
 
 class ArmSession:
     """Translate controller requests during one arm session."""
+
+    # Hardware playback advances only on explicit polls from its controller.
+    background_poll = False
 
     def __init__(self, arm: Arm):
         """Bind the session to its provider's arm."""
@@ -58,7 +62,7 @@ class ArmProvider:
         """Defer hardware connection until open and reserve the viewer for simulation."""
         self._open_arm = (lambda: nullcontext(arm)) if isinstance(arm, Arm) else arm
         self.port = port if isinstance(arm, Arm) and arm.simulated else None
-        self.opened = False
+        self._lock = Lock()
 
     def describe(self) -> dict:
         """Describe motion claims, state streams and the optional viewer."""
@@ -97,9 +101,8 @@ class ArmProvider:
     @contextmanager
     def open(self) -> Iterator[ArmSession]:
         """Stop active playback when the session closes."""
-        if self.opened:
+        if not self._lock.acquire(blocking=False):
             raise RuntimeError("Arm already open")
-        self.opened = True
         try:
             with self._open_arm() as arm, viewer(arm, self.port):
                 session = ArmSession(arm)
@@ -109,4 +112,4 @@ class ArmProvider:
                     session.closed = True
                     arm.stop()
         finally:
-            self.opened = False
+            self._lock.release()

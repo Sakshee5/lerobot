@@ -18,8 +18,8 @@ dependencies = [
 [project.optional-dependencies]
 hardware = ["lerobot[feetech]==0.7.2; python_version >= '3.12'"]
 
-[project.entry-points."behavior_controllers.adapters"]
-so101 = "so101_sdk.adapter:connect"
+[project.scripts]
+robot = "so101_sdk.adapter.service:main"
 
 [tool.setuptools]
 packages = ["so101_sdk", "so101_sdk.adapter", "so101_sdk.backends", "so101_sdk.laptop", "so101_sdk.sim"]
