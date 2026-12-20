@@ -18,6 +18,13 @@ dependencies = [
 [project.optional-dependencies]
 hardware = ["lerobot[feetech]==0.7.2; python_version >= '3.12'"]
 
+[dependency-groups]
+dev = ["behavior-adapter==0.1.0"]
+
+[tool.uv.sources]
+behavior-adapter = { path = "../../behavior_controllers/behavior_adapter", editable = true }
+lerobot = { path = "..", editable = true }
+
 [project.scripts]
 robot = "so101_sdk.adapter.service:main"
 
