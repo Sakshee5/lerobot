@@ -31,6 +31,12 @@ The `providers` list contains the arm and laptop descriptions. Append `--output 
 - `laptop/` owns the webcam, microphone and speaker. A `Laptop` session opens each device on first use and releases it on exit.
 - `adapter/profile.py` builds providers with `load_profile("so101/laptop")`. `adapter/service.py` serves them over loopback. Clients use `behavior_adapter.connect("so101", config="laptop")`. `adapter/arm.py` and `adapter/laptop.py` translate controller requests into SDK calls. The controller profile chooses the behaviors and their coordination rules.
 
+## Shared schemas
+
+Both providers use `behavior_adapter.schemas` for image points, posture, gestures, camera frames and audio. A manifest identifies shared inputs by ID. For example, call `schemas.parameters(operation)` on the `look_at` descriptor to inspect its accepted fields. The service checks shared payloads while the SDK owns gesture trajectories, device access and calibration.
+
+The diagnostic `so101-state.v1` stream is specific to the arm. Shared behaviors can use `body.posture` instead. The native `so101_sdk.Arm` API runs independently of the adapter package.
+
 ## Sleep and wake
 
 Both providers support rest. The arm stops motion and accepts only the sleep and wake poses (`droop` and `neutral`). The laptop closes the camera, microphone and speaker, then reopens each on first use after wake. A new session on the same SDK instance can adopt its rest state. A fresh simulator process starts with a new instance, so the controller profile determines scheduled sleep at startup.

@@ -5,6 +5,8 @@ from math import radians
 from pathlib import Path
 from xml.etree import ElementTree
 
+from behavior_adapter import schemas
+
 from so101_sdk import Arm
 from so101_sdk.adapter import ArmProvider
 
@@ -73,8 +75,8 @@ class ArmTests(unittest.TestCase):
     def test_sampled_joint_limits(self) -> None:
         limits = {joint.attrib["name"]: joint.find("limit").attrib
                   for joint in ElementTree.parse(MODEL).iter("joint") if joint.get("type") == "revolute"}
-        cases = {"empty.v1": {}, "idle-shift.v1": {"duration_s": 5},
-                 "image-point.v1": {"x": 1, "y": 1, "aspect": 0.5}}
+        cases = {schemas.EMPTY: {}, schemas.IDLE_SHIFT: {"duration_s": 5},
+                 schemas.IMAGE_POINT: {"x": 1, "y": 1, "aspect": 0.5}}
         for name, spec in ArmProvider(self.arm).describe()["operations"].items():
             schema = spec["input"]
             handle = self.arm.start(name, cases[schema])

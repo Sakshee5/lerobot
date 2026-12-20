@@ -3,6 +3,8 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 
+from behavior_adapter import schemas
+
 from ..laptop import Laptop, Playback, Snapshot
 
 
@@ -71,9 +73,9 @@ class LaptopProvider:
             "rest_control": True,
             "resources": ["camera.rgb", "audio.input", "audio.output"],
             "streams": {
-                "camera.rgb": {"output": "bgr8.v1", "claims": {"camera.rgb": "read"}},
+                "camera.rgb": {"output": schemas.BGR8, "claims": {"camera.rgb": "read"}},
                 "audio.input": {
-                    "output": "mono-f32.v1",
+                    "output": schemas.MONO_F32,
                     "claims": {"audio.input": "read"},
                     "ordered": True,
                     "sample_rate": self.laptop.microphone.sample_rate,
@@ -81,19 +83,19 @@ class LaptopProvider:
             },
             "operations": {
                 "capture_frame": {
-                    "input": "empty.v1",
-                    "output": "timestamped-png.v1",
+                    "input": schemas.EMPTY,
+                    "output": schemas.TIMESTAMPED_PNG,
                     "claims": {"camera.rgb": "read"},
                 },
                 "play_audio": {
-                    "input": "mono-f32.v1",
-                    "output": "empty.v1",
+                    "input": schemas.MONO_F32,
+                    "output": schemas.EMPTY,
                     "claims": {"audio.output": "write"},
                     "sample_rate": speaker.sample_rate,
                 },
                 "stream_audio": {
-                    "input": "empty.v1",
-                    "output": "audio-stream.v1",
+                    "input": schemas.EMPTY,
+                    "output": schemas.AUDIO_STREAM,
                     "claims": {"audio.output": "write"},
                     "sample_rate": speaker.sample_rate,
                     "drainable": speaker.drainable,

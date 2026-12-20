@@ -4,15 +4,17 @@ from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from threading import Lock
 
+from behavior_adapter import schemas
+
 from ..arm import Arm
 from ..motions import GESTURES, IMAGE_MOTIONS
 from ..playback import Playback
 from ..sim import viewer
 
 INPUTS = {
-    **dict.fromkeys(GESTURES, "empty.v1"),
-    **dict.fromkeys(IMAGE_MOTIONS, "image-point.v1"),
-    "idle_shift": "idle-shift.v1",
+    **dict.fromkeys(GESTURES, schemas.EMPTY),
+    **dict.fromkeys(IMAGE_MOTIONS, schemas.IMAGE_POINT),
+    "idle_shift": schemas.IDLE_SHIFT,
 }
 
 
@@ -45,7 +47,7 @@ class ArmSession:
             raise ValueError("Inactive or unknown stream")
         stamp, state = self.arm.latest_state()
         if stream == "body.posture":
-            return stamp, {"is_neutral": state["is_neutral"]}
+            return stamp, schemas.posture(state["is_neutral"])
         return stamp, state
 
     def start(self, name: str, arguments: dict) -> Playback:
@@ -90,10 +92,10 @@ class ArmProvider:
             "visualizations": views,
             "streams": {
                 "arm.state": {"output": "so101-state.v1", "role": "state", "claims": {"arm.state": "read"}},
-                "body.posture": {"output": "posture.v1", "claims": {"arm.state": "read"}},
+                "body.posture": {"output": schemas.POSTURE, "claims": {"arm.state": "read"}},
             },
             "operations": {
-                name: {"input": schema, "output": "playback.v1", "claims": {"arm.motion": "write"}}
+                name: {"input": schema, "output": schemas.PLAYBACK, "claims": {"arm.motion": "write"}}
                 for name, schema in INPUTS.items()
             },
         }
