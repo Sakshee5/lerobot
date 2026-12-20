@@ -1,5 +1,6 @@
 """Resolve device settings locally. Discovery never opens a serial or laptop device."""
 
+import re
 from functools import partial
 from pathlib import Path
 
@@ -56,8 +57,11 @@ def _rate(options: dict) -> int:
     return rate
 
 
-def load_profile(path: Path, port: int | None = None) -> list:
+def load_profile(profile: str, *, viewer_port: int | None = None) -> list:
     """Build providers without importing LeRobot or opening the viewer."""
+    if not re.fullmatch(r"so101/[a-zA-Z0-9_-]+", profile):
+        raise ValueError("Expected so101/<profile>")
+    path = PROFILES / f"{profile}.yaml"
     config = _read(path)
     if config.keys() != {"arm", "camera", "microphone", "speaker"}:
         raise ValueError("Expected arm, camera, microphone and speaker settings")
@@ -72,4 +76,4 @@ def load_profile(path: Path, port: int | None = None) -> list:
         microphone=Microphone(sample_rate=_rate(config["microphone"])),
         speaker=Speaker(sample_rate=_rate(config["speaker"])),
     )
-    return [_arm(config["arm"], path.parent, port), LaptopProvider(laptop)]
+    return [_arm(config["arm"], path.parent, viewer_port), LaptopProvider(laptop)]

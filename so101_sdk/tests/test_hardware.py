@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 import yaml
 
 from so101_sdk import Arm
-from so101_sdk.adapter import ArmProvider, connect
+from so101_sdk.adapter import ArmProvider, load_profile
 from so101_sdk.backends import Backend, JointRange
 from so101_sdk.backends.hardware import open_hardware
 from so101_sdk.backends.simulation import RANGES
@@ -53,7 +53,7 @@ class HardwareTests(unittest.TestCase):
 
     def test_discovery_and_default_arm_never_construct_a_driver(self) -> None:
         """Keep simulation independent of the optional hardware environment."""
-        provider, _ = connect("so101", None, config="laptop")
+        provider, _ = load_profile("so101/laptop")
         with provider.open() as session:
             session.start("curious", {}).poll()
         self.driver.SO101Follower.assert_not_called()
@@ -81,11 +81,11 @@ class HardwareTests(unittest.TestCase):
     def test_switch_backend_only_in_adapter_profile(self) -> None:
         """Select physical execution without touching the controller or opening devices at discovery."""
         path, config = self._deployment()
-        with patch("so101_sdk.adapter.PROFILES", path.parent.parent):
+        with patch("so101_sdk.adapter.profile.PROFILES", path.parent.parent):
             path.write_text(yaml.safe_dump({**config, "arm": {"type": "simulated"}}))
-            sim, _ = connect("so101", 8764, config="laptop")
+            sim, _ = load_profile("so101/laptop", viewer_port=8766)
             path.write_text(yaml.safe_dump(config))
-            hardware, laptop = connect("so101", 8764, config="laptop")
+            hardware, laptop = load_profile("so101/laptop", viewer_port=8766)
             self.assertEqual(laptop.laptop.camera.device, 1)
             self.assertEqual(laptop.describe()["streams"]["audio.input"]["sample_rate"], 24000)
             self.assertTrue(sim.describe()["visualizations"])
@@ -102,7 +102,7 @@ class HardwareTests(unittest.TestCase):
         """Reject unknown modes and missing, incomplete or invalid calibration without fallback."""
         path, config = self._deployment()
         (path.parent / "partial.yaml").write_text("gripper: {}")
-        with patch("so101_sdk.adapter.PROFILES", path.parent.parent):
+        with patch("so101_sdk.adapter.profile.PROFILES", path.parent.parent):
             for change in (
                 {"type": "simulated"},
                 {"type": "auto"},
@@ -113,17 +113,17 @@ class HardwareTests(unittest.TestCase):
             ):
                 path.write_text(yaml.safe_dump({**config, "arm": {**config["arm"], **change}}))
                 with self.subTest(change=change), self.assertRaises(ValueError):
-                    connect("so101", None, config="laptop")
+                    load_profile("so101/laptop")
             with self.assertRaises(ValueError):
-                connect("so101", None, config="../laptop")
+                load_profile("so101/../laptop")
         self.driver.SO101Follower.assert_not_called()
 
     def test_failed_hardware_open_releases_provider(self) -> None:
         """Allow a fresh session after the driver rejected the first calibration."""
         path, config = self._deployment()
         path.write_text(yaml.safe_dump(config))
-        with patch("so101_sdk.adapter.PROFILES", path.parent.parent):
-            provider, _ = connect("so101", None, config="laptop")
+        with patch("so101_sdk.adapter.profile.PROFILES", path.parent.parent):
+            provider, _ = load_profile("so101/laptop")
         self.robot.is_calibrated = False
         with self.assertRaisesRegex(RuntimeError, "calibration"), provider.open():
             self.fail()

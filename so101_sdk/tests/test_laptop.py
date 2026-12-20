@@ -9,16 +9,21 @@ from unittest.mock import MagicMock, patch
 import cv2
 import numpy as np
 
-from so101_sdk.adapter import LaptopProvider, connect
+from so101_sdk.adapter import LaptopProvider, load_profile
 from so101_sdk.laptop import Laptop
 
 
 class LaptopTests(unittest.TestCase):
+    """Exercise the laptop adapter without real peripherals."""
+
     def test_discovery_and_unrequested_devices_stay_closed(self) -> None:
-        with (patch("so101_sdk.laptop.Camera.open") as camera,
-              patch("so101_sdk.laptop.Microphone.open") as microphone,
-              patch("so101_sdk.laptop.Speaker.open") as speaker):
-            _, provider = connect("so101", None, config="laptop")
+        """Check lazy opening during discovery and an idle session."""
+        with (
+            patch("so101_sdk.laptop.Camera.open") as camera,
+            patch("so101_sdk.laptop.Microphone.open") as microphone,
+            patch("so101_sdk.laptop.Speaker.open") as speaker,
+        ):
+            _, provider = load_profile("so101/laptop")
             manifest = provider.describe()
             self.assertTrue(manifest["streams"]["audio.input"]["ordered"])
             self.assertTrue(manifest["operations"]["stream_audio"]["drainable"])
@@ -31,20 +36,20 @@ class LaptopTests(unittest.TestCase):
                 device.assert_not_called()
 
     def test_frame_consumers_share_camera_and_release_it_on_failure(self) -> None:
+        """Verify concurrent reads and cleanup after a failed consumer."""
         camera = MagicMock()
         frame = np.arange(36, dtype=np.uint8).reshape(3, 4, 3)
         camera.latest_frame.return_value = (42.0, frame)
         provider = LaptopProvider(Laptop(camera=camera))
-        with self.assertRaisesRegex(RuntimeError, "consumer failed"):
-            with provider.open() as session:
-                with ThreadPoolExecutor(max_workers=2) as workers:
-                    frames = list(workers.map(session.latest, ["camera.rgb"] * 4))
-                self.assertTrue(all(data is frame for _, data in frames))
-                result = session.start("capture_frame", {}).poll()["result"]
-                self.assertEqual(result["timestamp"], 42.0)
-                data = np.frombuffer(b64decode(result["data_base64"]), np.uint8)
-                np.testing.assert_array_equal(cv2.imdecode(data, cv2.IMREAD_COLOR), frame)
-                raise RuntimeError("consumer failed")
+        with self.assertRaisesRegex(RuntimeError, "consumer failed"), provider.open() as session:
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                frames = list(workers.map(session.latest, ["camera.rgb"] * 4))
+            self.assertTrue(all(data is frame for _, data in frames))
+            result = session.start("capture_frame", {}).poll()["result"]
+            self.assertEqual(result["timestamp"], 42.0)
+            data = np.frombuffer(b64decode(result["data_base64"]), np.uint8)
+            np.testing.assert_array_equal(cv2.imdecode(data, cv2.IMREAD_COLOR), frame)
+            raise RuntimeError("consumer failed")
         camera.open.assert_called_once_with()
         camera.open.return_value.__exit__.assert_called_once()
         with provider.open() as fresh:
@@ -54,10 +59,13 @@ class LaptopTests(unittest.TestCase):
         self.assertEqual(camera.open.call_count, 2)
 
     def test_ordered_input_and_streaming_output(self) -> None:
+        """Check ordered microphone blocks and the speaker lifecycle."""
         laptop = Laptop()
         provider = LaptopProvider(laptop)
-        with (patch("so101_sdk.laptop.microphone._driver") as mic,
-              patch("so101_sdk.laptop.speaker._driver") as speaker):
+        with (
+            patch("so101_sdk.laptop.microphone._driver") as mic,
+            patch("so101_sdk.laptop.speaker._driver") as speaker,
+        ):
             samples = np.full((960, 1), 0.25, np.float32)
 
             def receive(**options: Any) -> MagicMock:

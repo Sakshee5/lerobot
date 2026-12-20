@@ -1,11 +1,10 @@
 """Serve one SO-101 deployment through the shared loopback protocol."""
 
 import argparse
-import json
 
 from behavior_adapter import RobotServer, write_manifest
 
-from . import connect
+from .profile import load_profile
 
 
 def main() -> None:
@@ -22,16 +21,13 @@ def main() -> None:
     serve.add_argument("--no-viewer", action="store_true")
     args = parser.parse_args()
     try:
-        robot, config = args.profile.split("/")
         viewer = args.viewer_port if args.command == "serve" and not args.no_viewer else None
         if viewer is not None and (viewer == args.port or not 0 < viewer <= 65535):
             raise ValueError("Choose a valid viewer port distinct from the service port")
-        providers = connect(robot, viewer, config=config)
+        providers = load_profile(args.profile, viewer_port=viewer)
+        robot, config = args.profile.split("/")
         if args.command == "check":
-            if args.output:
-                write_manifest(args.output, robot, config, providers)
-            else:
-                print(json.dumps([p.describe() for p in providers], indent=2))
+            write_manifest(args.output, robot, config, providers)
             return
         with RobotServer(robot, providers, args.port, config=config) as host:
             print(f"READY {args.profile} on 127.0.0.1:{host.server_address[1]}", flush=True)

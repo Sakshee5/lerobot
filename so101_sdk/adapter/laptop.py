@@ -7,21 +7,27 @@ from ..laptop import Laptop, Playback, Snapshot
 
 
 class LaptopSession:
+    """Translate a single client's stream and audio requests."""
+
     def __init__(self, laptop: Laptop) -> None:
+        """Bind this session to the open laptop."""
         self.laptop = laptop
         self.closed = False
 
     def adopt_rest(self) -> bool:
+        """Report the SDK's current rest state."""
         if self.closed:
             raise ValueError("Inactive session")
         return self.laptop.resting
 
     def set_rest(self, enabled: bool) -> None:
+        """Suspend or resume the laptop peripherals."""
         if self.closed or type(enabled) is not bool:
             raise ValueError("Inactive session or invalid rest mode")
         self.laptop.set_rest(enabled)
 
     def latest(self, stream: str) -> tuple:
+        """Read the newest timestamped camera frame or microphone block."""
         if not self.closed:
             if stream == "camera.rgb":
                 return self.laptop.latest_frame()
@@ -30,11 +36,13 @@ class LaptopSession:
         raise ValueError("Inactive or unknown stream")
 
     def read_since(self, stream: str, cursor: int | None) -> tuple[int, tuple]:
+        """Read ordered microphone blocks after the supplied cursor."""
         if self.closed or stream != "audio.input":
             raise ValueError("Inactive or unordered stream")
         return self.laptop.read_since(cursor)
 
     def start(self, name: str, arguments: dict) -> Playback | Snapshot:
+        """Dispatch a snapshot or speaker request to the SDK."""
         if self.closed or not isinstance(arguments, dict):
             raise ValueError("Inactive session or invalid arguments")
         if name == "capture_frame" and not arguments:
@@ -47,38 +55,55 @@ class LaptopSession:
 
 
 class LaptopProvider:
+    """Publish the laptop's camera, microphone and speaker together."""
+
     def __init__(self, laptop: Laptop) -> None:
+        """Keep the configured devices closed until the session needs them."""
         self.laptop = laptop
 
     def describe(self) -> dict:
+        """Describe the available streams, operations and audio rates."""
         speaker = self.laptop.speaker
         return {
-            "version": 1, "robot_id": "so101", "provider": "laptop", "rest_control": True,
+            "version": 1,
+            "robot_id": "so101",
+            "provider": "laptop",
+            "rest_control": True,
             "resources": ["camera.rgb", "audio.input", "audio.output"],
             "streams": {
                 "camera.rgb": {"output": "bgr8.v1", "claims": {"camera.rgb": "read"}},
                 "audio.input": {
-                    "output": "mono-f32.v1", "claims": {"audio.input": "read"},
-                    "ordered": True, "sample_rate": self.laptop.microphone.sample_rate,
+                    "output": "mono-f32.v1",
+                    "claims": {"audio.input": "read"},
+                    "ordered": True,
+                    "sample_rate": self.laptop.microphone.sample_rate,
                 },
             },
             "operations": {
                 "capture_frame": {
-                    "input": "empty.v1", "output": "timestamped-png.v1", "claims": {"camera.rgb": "read"},
+                    "input": "empty.v1",
+                    "output": "timestamped-png.v1",
+                    "claims": {"camera.rgb": "read"},
                 },
                 "play_audio": {
-                    "input": "mono-f32.v1", "output": "empty.v1", "claims": {"audio.output": "write"},
+                    "input": "mono-f32.v1",
+                    "output": "empty.v1",
+                    "claims": {"audio.output": "write"},
                     "sample_rate": speaker.sample_rate,
                 },
                 "stream_audio": {
-                    "input": "empty.v1", "output": "audio-stream.v1", "claims": {"audio.output": "write"},
-                    "sample_rate": speaker.sample_rate, "drainable": speaker.drainable,
+                    "input": "empty.v1",
+                    "output": "audio-stream.v1",
+                    "claims": {"audio.output": "write"},
+                    "sample_rate": speaker.sample_rate,
+                    "drainable": speaker.drainable,
                 },
             },
         }
 
     @contextmanager
     def open(self) -> Iterator[LaptopSession]:
+        """Release the client's devices on exit, including after a failed operation."""
         with self.laptop.open() as laptop:
             session = LaptopSession(laptop)
             try:

@@ -12,14 +12,24 @@ npm.cmd --prefix so101_sdk/sim ci --ignore-scripts
 uv run --no-config --no-project --isolated --python 3.12 --with-editable ./so101_sdk --with-editable ../behavior_controllers/behavior_adapter robot serve so101/laptop
 ```
 
-In the controller checkout, run `uv run --locked behaviors serve so101/laptop`. Open [Behavior Studio](http://127.0.0.1:8765/) and try Curious. The laptop session uses the webcam and speaker and sends microphone audio to OpenAI while awake. Stop the controller and then the service with Ctrl+C. The service uses port 8764 and the simulator uses 8766. Pass `--no-viewer` to run headless.
+In the controller checkout, run `uv run --locked behaviors serve so101/laptop`. Open [Behavior Studio](http://127.0.0.1:8765/) and try Curious. The laptop session uses the webcam and speaker and sends microphone audio to OpenAI while awake. Stop the controller and then the service with Ctrl+C. The service listens on port 8764. The simulation viewer listens on 8766 while an arm session is open. Pass `--no-viewer` to run headless.
+
+## Inspect the profile offline
+
+From the LeRobot checkout, run this command to see both providers without starting the viewer or opening any devices.
+
+```powershell
+uv run --no-config --no-project --isolated --python 3.12 --with-editable ./so101_sdk --with-editable ../behavior_controllers/behavior_adapter robot check so101/laptop
+```
+
+The `providers` list contains the arm and laptop descriptions. Append `--output ../behavior_controllers/profiles/so101/laptop.manifest.json` to refresh the same document for offline Explorer. Live discovery also includes the simulator URL when the viewer is enabled.
 
 ## Ownership
 
 - `arm.py` exposes the motion API. `motions.py` defines poses and gestures, and `playback.py` samples them for either backend.
 - `backends/` maps model degrees to LeRobot position actions and observations. `sim/` serves the read-only browser viewer.
 - `laptop/` owns the webcam, microphone and speaker. A `Laptop` session opens each device on first use and releases it on exit.
-- `adapter/service.py` serves the providers. `adapter/arm.py` and `adapter/laptop.py` translate controller requests into SDK calls. The controller profile chooses the behaviors and their coordination rules.
+- `adapter/profile.py` builds providers with `load_profile("so101/laptop")`. `adapter/service.py` serves them over loopback. Clients use `behavior_adapter.connect("so101", config="laptop")`. `adapter/arm.py` and `adapter/laptop.py` translate controller requests into SDK calls. The controller profile chooses the behaviors and their coordination rules.
 
 ## Sleep and wake
 
