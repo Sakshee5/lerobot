@@ -1,4 +1,4 @@
-"""Kinematic SO-101 follower. No serial connections or motor commands."""
+"""SO-101 expressive motion API. Arm() always starts in simulation."""
 
 from .arm import Arm
 

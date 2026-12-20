@@ -1,0 +1,110 @@
+"""Expose arm motion, posture and the optional read-only viewer."""
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+
+from ..arm import Arm
+from ..motions import GESTURES, IMAGE_MOTIONS
+from ..playback import Playback
+from ..sim import viewer
+
+INPUTS = {
+    **dict.fromkeys(GESTURES, "empty.v1"),
+    **dict.fromkeys(IMAGE_MOTIONS, "image-point.v1"),
+    "idle_shift": "idle-shift.v1",
+}
+
+
+class ArmSession:
+    """Translate controller requests during one arm session."""
+
+    def __init__(self, arm: Arm):
+        """Bind the session to its provider's arm."""
+        self.arm = arm
+        self.closed = False
+
+    def adopt_rest(self) -> bool:
+        """Report whether this arm is already resting."""
+        if self.closed:
+            raise ValueError("Inactive session")
+        return self.arm.resting
+
+    def set_rest(self, enabled: bool) -> None:
+        """Apply the controller's rest transition."""
+        if self.closed or type(enabled) is not bool:
+            raise ValueError("Inactive session or invalid rest mode")
+        self.arm.set_rest(enabled)
+
+    def latest(self, stream: str) -> tuple[float, dict]:
+        """Read native joint diagnostics or the shared neutral posture flag."""
+        if self.closed or stream not in ("arm.state", "body.posture"):
+            raise ValueError("Inactive or unknown stream")
+        stamp, state = self.arm.latest_state()
+        if stream == "body.posture":
+            return stamp, {"is_neutral": state["is_neutral"]}
+        return stamp, state
+
+    def start(self, name: str, arguments: dict) -> Playback:
+        """Forward a declared operation to the arm."""
+        if self.closed or name not in INPUTS:
+            raise ValueError("Inactive or unknown operation")
+        return self.arm.start(name, arguments)
+
+
+class ArmProvider:
+    """Advertise SO-101 capabilities to Behavior Controller."""
+
+    def __init__(self, arm: Arm, port: int | None = None):
+        """Attach an optional local viewer to the supplied arm."""
+        self.arm = arm
+        self.port = port
+        self.opened = False
+
+    def describe(self) -> dict:
+        """Describe motion claims, state streams and the optional viewer."""
+        views = (
+            []
+            if self.port is None
+            else [
+                {
+                    "id": "so101",
+                    "type": "embed",
+                    "title": "SO-101 simulator",
+                    "placement": "primary",
+                    "url": f"http://127.0.0.1:{self.port}/",
+                    "controls": ["reset_view"],
+                    "hint": "Drag to orbit, scroll to zoom",
+                }
+            ]
+        )
+        return {
+            "version": 1,
+            "robot_id": "so101",
+            "provider": "arm",
+            "rest_control": True,
+            "resources": ["arm.motion", "arm.state"],
+            "visualizations": views,
+            "streams": {
+                "arm.state": {"output": "so101-state.v1", "role": "state", "claims": {"arm.state": "read"}},
+                "body.posture": {"output": "posture.v1", "claims": {"arm.state": "read"}},
+            },
+            "operations": {
+                name: {"input": schema, "output": "playback.v1", "claims": {"arm.motion": "write"}}
+                for name, schema in INPUTS.items()
+            },
+        }
+
+    @contextmanager
+    def open(self) -> Iterator[ArmSession]:
+        """Stop active playback when the session closes."""
+        if self.opened:
+            raise RuntimeError("Arm already open")
+        session = ArmSession(self.arm)
+        self.opened = True
+        try:
+            with viewer(self.arm, self.port):
+                yield session
+        finally:
+            session.closed = True
+            self.opened = False
+            self.arm.stop()

@@ -6,9 +6,9 @@ build-backend = "setuptools.build_meta"
 name = "so101-sdk"
 version = "0.1.0"
 requires-python = ">=3.10"
-description = "Kinematic SO-101 follower and behavior controller adapter"
+description = "SO-101 motion, simulation, LeRobot backend and behavior controller adapter"
 dependencies = [
-    "numpy>=1.26.4,<2",
+    "numpy>=1.26.4,<2.6",
     "opencv-python-headless==4.11.0.86",
     "sounddevice>=0.5,<1",
     "cv2-enumerate-cameras>=1.4,<2; sys_platform == 'win32'",
@@ -18,7 +18,7 @@ dependencies = [
 so101 = "so101_sdk.adapter:connect"
 
 [tool.setuptools]
-packages = ["so101_sdk", "so101_sdk.adapter", "so101_sdk.laptop", "so101_sdk.sim"]
+packages = ["so101_sdk", "so101_sdk.adapter", "so101_sdk.backends", "so101_sdk.laptop", "so101_sdk.sim"]
 package-dir = { so101_sdk = "." }
 
 [tool.setuptools.package-data]
