@@ -9,7 +9,7 @@ from so101_sdk.backends.simulation import RANGES
 from so101_sdk.motions import JOINTS
 
 
-@unittest.skipUnless(find_spec("lerobot"), "Requires the separate LeRobot environment")
+@unittest.skipUnless(find_spec("lerobot"), "Requires the optional LeRobot hardware dependency")
 class FollowerTests(unittest.TestCase):
     """Verify the installed SO101Follower against an in-memory bus."""
 

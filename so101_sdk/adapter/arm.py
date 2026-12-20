@@ -1,7 +1,7 @@
 """Expose arm motion, posture and the optional read-only viewer."""
 
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 
 from ..arm import Arm
 from ..motions import GESTURES, IMAGE_MOTIONS
@@ -54,10 +54,10 @@ class ArmSession:
 class ArmProvider:
     """Advertise SO-101 capabilities to Behavior Controller."""
 
-    def __init__(self, arm: Arm, port: int | None = None):
-        """Attach an optional local viewer to the supplied arm."""
-        self.arm = arm
-        self.port = port
+    def __init__(self, arm: Arm | Callable[[], AbstractContextManager[Arm]], port: int | None = None):
+        """Defer hardware connection until open and reserve the viewer for simulation."""
+        self._open_arm = (lambda: nullcontext(arm)) if isinstance(arm, Arm) else arm
+        self.port = port if isinstance(arm, Arm) and arm.simulated else None
         self.opened = False
 
     def describe(self) -> dict:
@@ -99,12 +99,14 @@ class ArmProvider:
         """Stop active playback when the session closes."""
         if self.opened:
             raise RuntimeError("Arm already open")
-        session = ArmSession(self.arm)
         self.opened = True
         try:
-            with viewer(self.arm, self.port):
-                yield session
+            with self._open_arm() as arm, viewer(arm, self.port):
+                session = ArmSession(arm)
+                try:
+                    yield session
+                finally:
+                    session.closed = True
+                    arm.stop()
         finally:
-            session.closed = True
             self.opened = False
-            self.arm.stop()

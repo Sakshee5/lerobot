@@ -58,6 +58,18 @@ class JointRange:
         return min(self.high_deg, max(self.low_deg, angle))
 
 
+def validate_ranges(ranges: Mapping[str, JointRange]) -> None:
+    """Check a full mapping before constructing or connecting a follower."""
+    if set(ranges) != set(JOINTS):
+        raise ValueError("Expected ranges for all six SO-101 joints")
+    for name, axis in ranges.items():
+        if name == "gripper":
+            if not all(0 <= value <= 100 for value in (axis.at_low, axis.at_high)):
+                raise ValueError("LeRobot gripper positions must be between 0 and 100")
+        elif not isclose(abs(axis.scale), 1.0):
+            raise ValueError(f"Expected calibrated degrees for {name}")
+
+
 class Backend:
     """Translate between gesture poses and the follower's position features."""
 
@@ -65,15 +77,8 @@ class Backend:
 
     def __init__(self, follower: Follower, ranges: Mapping[str, JointRange]):
         """Require calibrated degrees on body joints and normalized gripper readings."""
-        if set(ranges) != set(JOINTS):
-            raise ValueError("Expected ranges for all six SO-101 joints")
+        validate_ranges(ranges)
         self.ranges = dict(ranges)
-        for name, axis in self.ranges.items():
-            if name == "gripper":
-                if not all(0 <= value <= 100 for value in (axis.at_low, axis.at_high)):
-                    raise ValueError("LeRobot gripper positions must be between 0 and 100")
-            elif not isclose(abs(axis.scale), 1.0):
-                raise ValueError(f"Expected calibrated degrees for {name}")
         self.follower = follower
 
     def action(self, pose: Pose) -> dict[str, float]:

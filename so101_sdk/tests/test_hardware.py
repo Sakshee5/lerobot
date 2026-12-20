@@ -2,8 +2,13 @@
 
 import sys
 import unittest
+from dataclasses import asdict
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import ModuleType
 from unittest.mock import Mock, patch
+
+import yaml
 
 from so101_sdk import Arm
 from so101_sdk.adapter import ArmProvider, connect
@@ -52,6 +57,80 @@ class HardwareTests(unittest.TestCase):
         with provider.open() as session:
             session.start("curious", {}).poll()
         self.driver.SO101Follower.assert_not_called()
+
+    def _deployment(self) -> tuple[Path, dict]:
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        folder = Path(temp.name) / "so101"
+        folder.mkdir()
+        calibration = folder / "ranges.local.yaml"
+        calibration.write_text(yaml.safe_dump({name: asdict(axis) for name, axis in self.ranges.items()}))
+        return folder / "laptop.yaml", {
+            "arm": {
+                "type": "lerobot",
+                "port": "mock-port",
+                "robot_id": "fixture",
+                "calibration": calibration.name,
+                "max_relative_target": 2,
+            },
+            "camera": {"type": "webcam", "device": 1},
+            "microphone": {"sample_rate": 24000},
+            "speaker": {"sample_rate": 48000},
+        }
+
+    def test_switch_backend_only_in_adapter_profile(self) -> None:
+        """Select physical execution without touching the controller or opening devices at discovery."""
+        path, config = self._deployment()
+        with patch("so101_sdk.adapter.PROFILES", path.parent.parent):
+            path.write_text(yaml.safe_dump({**config, "arm": {"type": "simulated"}}))
+            sim, _ = connect("so101", 8764, config="laptop")
+            path.write_text(yaml.safe_dump(config))
+            hardware, laptop = connect("so101", 8764, config="laptop")
+            self.assertEqual(laptop.laptop.camera.device, 1)
+            self.assertEqual(laptop.describe()["streams"]["audio.input"]["sample_rate"], 24000)
+            self.assertTrue(sim.describe()["visualizations"])
+            self.assertEqual(hardware.describe(), {**sim.describe(), "visualizations": []})
+            self.driver.SO101Follower.assert_not_called()
+            with hardware.open() as session:
+                self.assertFalse(session.arm.simulated)
+                self.assertTrue(session.latest("body.posture")[1]["is_neutral"])
+                session.start("nod", {}).poll()
+                self.robot.send_action.assert_called_once()
+            self.robot.disconnect.assert_called_once()
+
+    def test_invalid_profile_never_opens_a_device(self) -> None:
+        """Reject unknown modes and missing, incomplete or invalid calibration without fallback."""
+        path, config = self._deployment()
+        (path.parent / "partial.yaml").write_text("gripper: {}")
+        with patch("so101_sdk.adapter.PROFILES", path.parent.parent):
+            for change in (
+                {"type": "simulated"},
+                {"type": "auto"},
+                {"port": None},
+                {"max_relative_target": 0},
+                {"calibration": "missing.yaml"},
+                {"calibration": "partial.yaml"},
+            ):
+                path.write_text(yaml.safe_dump({**config, "arm": {**config["arm"], **change}}))
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    connect("so101", None, config="laptop")
+            with self.assertRaises(ValueError):
+                connect("so101", None, config="../laptop")
+        self.driver.SO101Follower.assert_not_called()
+
+    def test_failed_hardware_open_releases_provider(self) -> None:
+        """Allow a fresh session after the driver rejected the first calibration."""
+        path, config = self._deployment()
+        path.write_text(yaml.safe_dump(config))
+        with patch("so101_sdk.adapter.PROFILES", path.parent.parent):
+            provider, _ = connect("so101", None, config="laptop")
+        self.robot.is_calibrated = False
+        with self.assertRaisesRegex(RuntimeError, "calibration"), provider.open():
+            self.fail()
+        self.robot.is_calibrated = True
+        with provider.open() as session:
+            self.assertFalse(session.adopt_rest())
+        self.assertEqual(self.robot.disconnect.call_count, 2)
 
     def test_same_motion_and_model_feedback_with_calibrated_units(self) -> None:
         """Compare the simulated and measured greeting throughout playback."""

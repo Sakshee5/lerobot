@@ -45,13 +45,42 @@ This model visualizes gestures. It does not simulate collisions, loads or motor 
 
 ## Optional physical follower
 
-The `so101/laptop` adapter always starts the simulator. Hardware is an explicit SDK context, with no automatic port detection or switch based on installed packages. Keep this checkout in a separate Python 3.12 environment for hardware work. Its LeRobot package requires NumPy 2 and filelock 4, while the current controller pins earlier versions. From the LeRobot root, verify the packages without opening a port.
+The [SDK adapter profile](adapter/profiles/so101/laptop.yaml) defaults to `arm: {type: simulated}`. The controller's separate behavior profile stays the same. The adapter reads the SDK profile on startup. Only a physical session imports LeRobot and opens the configured port. The viewer is exclusive to simulation.
+
+Use the controller's Python 3.12 environment with the optional `hardware` extra and this checkout of LeRobot. Run the following from `behavior_controllers` to validate configuration without opening any devices. This same command works with either arm type.
 
 ```powershell
-uv run --no-project --isolated --python 3.12 --with-editable ".[feetech]" --with-editable ./so101_sdk python -c "from lerobot.robots.so_follower import SO101Follower; from so101_sdk.backends.hardware import open_hardware"
+uv run --locked --with-editable "../lerobot/so101_sdk[hardware]" --with-editable ../lerobot python -m behavior_controllers check so101/laptop
 ```
 
-The explicit entry point is `so101_sdk.backends.hardware.open_hardware(port=..., robot_id=..., ranges=..., max_relative_target=...)`. It yields the same `Arm` API as simulation. Opening the context calls LeRobot's real `connect(calibrate=False)`, which configures the motors and can change torque. Exiting stops active playback and disconnects. LeRobot disables torque on disconnect by default.
+For hardware, replace only the `arm` mapping in the SDK profile. Use your actual deployment values. These placeholders deliberately cannot run a robot.
+
+```yaml
+arm:
+  type: lerobot
+  port: <serial port>
+  robot_id: <LeRobot calibration ID>
+  calibration: ranges.local.yaml
+  max_relative_target: <verified numeric limit>
+```
+
+The `calibration` path is relative to the SDK profile. It names a local mapping between model and motor coordinates, separate from LeRobot's saved motor calibration. Create a mapping for each of `shoulder_pan`, `shoulder_lift`, `elbow_flex`, `wrist_flex`, `wrist_roll` and `gripper` with these four numeric fields.
+
+```yaml
+shoulder_pan:
+  low_deg: <lower model angle>
+  high_deg: <upper model angle>
+  at_low: <follower reading at lower angle>
+  at_high: <follower reading at upper angle>
+```
+
+Invalid settings stop startup. Keep `*.local.yaml` files and the edited hardware profile out of commits. Restore `arm: {type: simulated}` to switch back. The laptop camera and audio configuration stays in place.
+
+After bench validation, replace `check` with `serve` and restart. A live session can trigger autonomous gestures, sleep transitions and audio capture. Opening the arm calls LeRobot's `connect(calibrate=False)`, which configures motors and can change torque. Closing the session stops active playback and disconnects. LeRobot disables torque on disconnect by default.
+
+### Native Python API
+
+The adapter uses `so101_sdk.backends.hardware.open_hardware(port=..., robot_id=..., ranges=..., max_relative_target=...)`. You can also use this context manager independently of Behavior Controller. It yields the same `Arm` API as simulation.
 
 - Supply the port and ID of an already calibrated follower. The SDK checks for six stored calibration entries before connecting and checks the driver's calibration match after connecting.
 - Supply one `so101_sdk.backends.JointRange(low_deg, high_deg, at_low, at_high)` per joint. The first two numbers specify the verified travel interval in model degrees. The last two give corresponding LeRobot readings in order, accounting for offsets or reversed axes. Body joints use degrees. The gripper uses normalized opening from 0 to 100. Never substitute the simulator's model limits for measured ranges.
@@ -62,8 +91,8 @@ Physical motion and stopping are unverified. Before playing gestures on a real a
 
 ## Offline tests
 
-From `behavior_controllers`, run `uv run --with-editable ../lerobot/so101_sdk python -m unittest discover -s ../lerobot/so101_sdk/tests`. The suite covers playback, cancellation, model limits, mocked follower feedback and laptop sessions. It never connects to motors or laptop devices. To include the real LeRobot follower test with a fake serial bus, run the suite in the hardware environment from the LeRobot root.
+From `behavior_controllers`, run `uv run --with-editable ../lerobot/so101_sdk python -m unittest discover -s ../lerobot/so101_sdk/tests`. The suite covers playback, cancellation, model limits, mocked follower feedback and laptop sessions. It never connects to motors or laptop devices. To include the real LeRobot follower test with a fake serial bus, run from the controller directory.
 
 ```powershell
-uv run --no-project --isolated --python 3.12 --with-editable ".[feetech]" --with-editable ./so101_sdk python -m unittest discover -s so101_sdk/tests
+uv run --locked --with-editable "../lerobot/so101_sdk[hardware]" --with-editable ../lerobot python -m unittest discover -s ../lerobot/so101_sdk/tests
 ```
