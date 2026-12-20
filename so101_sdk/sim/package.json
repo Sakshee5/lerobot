@@ -1,0 +1,9 @@
+{
+  "name": "so101-viewer",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "three": "0.180.0",
+    "urdf-loader": "0.13.1"
+  }
+}
