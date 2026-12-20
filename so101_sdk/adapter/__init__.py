@@ -22,6 +22,16 @@ class Session:
         self.arm = arm
         self.closed = False
 
+    def adopt_rest(self) -> bool:
+        if self.closed:
+            raise ValueError("Inactive session")
+        return self.arm.resting
+
+    def set_rest(self, enabled: bool) -> None:
+        if self.closed or type(enabled) is not bool:
+            raise ValueError("Inactive session or invalid rest mode")
+        self.arm.set_rest(enabled)
+
     def latest(self, stream: str) -> tuple[float, dict]:
         if self.closed or stream not in ("arm.state", "body.posture"):
             raise ValueError("Inactive or unknown stream")
@@ -49,7 +59,7 @@ class ArmProvider:
             "hint": "Drag to orbit, scroll to zoom",
         }]
         return {
-            "version": 1, "robot_id": "so101", "provider": "arm",
+            "version": 1, "robot_id": "so101", "provider": "arm", "rest_control": True,
             "resources": ["arm.motion", "arm.state"], "visualizations": views,
             "streams": {
                 "arm.state": {"output": "so101-state.v1", "role": "state", "claims": {"arm.state": "read"}},

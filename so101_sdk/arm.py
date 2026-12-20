@@ -136,6 +136,13 @@ class Arm:
         self.pose = NEUTRAL
         self.lock = RLock()
         self.active: Playback | None = None
+        self.resting = False
+
+    def set_rest(self, enabled: bool) -> None:
+        with self.lock:
+            if enabled:
+                self.stop()
+            self.resting = enabled
 
     def update(self) -> float:
         now = self.clock()
@@ -147,6 +154,8 @@ class Arm:
 
     def start(self, name: str, arguments: dict | None = None) -> Playback:
         with self.lock:
+            if self.resting and name not in ("droop", "neutral"):
+                raise RuntimeError("Arm is resting")
             now = self.update()
             if self.active:
                 raise RuntimeError("Arm motion is busy")

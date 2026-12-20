@@ -23,6 +23,7 @@ class Laptop:
 
     def __post_init__(self) -> None:
         self._lock = Lock()
+        self.resting = False
         self._stack: ExitStack | None = None
         self._active: set[Camera | Microphone | Speaker] = set()
 
@@ -40,11 +41,23 @@ class Laptop:
                 self._active.clear()
                 stack.close()
 
+    def set_rest(self, enabled: bool) -> None:
+        """Suspend all devices. On wake they reopen on first use."""
+        with self._lock:
+            if self._stack is None:
+                raise RuntimeError("Laptop is closed")
+            self.resting = enabled
+            if enabled:
+                self._active.clear()
+                self._stack.close()
+
     @contextmanager
     def _using(self, device: Camera | Microphone | Speaker) -> Iterator[None]:
         with self._lock:
             if self._stack is None:
                 raise RuntimeError("Laptop is closed")
+            if self.resting:
+                raise RuntimeError("Laptop is resting")
             if device not in self._active:
                 self._stack.enter_context(device.open())
                 self._active.add(device)

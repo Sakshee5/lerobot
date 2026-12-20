@@ -20,6 +20,10 @@ Open [Behavior Studio](http://127.0.0.1:8765/) and try Curious. Press Ctrl+C to 
 - `laptop/` owns the webcam, microphone and speaker. A `Laptop` session opens each device on first use and releases it on exit.
 - `adapter/` describes these capabilities to the controller and maps requests to the SDK. The controller profile chooses the behaviors and their coordination rules.
 
+## Sleep and wake
+
+Both providers support rest. The arm stops motion and accepts only the sleep and wake poses (`droop` and `neutral`). The laptop closes the camera, microphone and speaker, then reopens each on first use after wake. A new session on the same SDK instance can adopt its rest state. A fresh simulator process starts with a new instance, so the controller profile determines scheduled sleep at startup.
+
 ## Motion API
 
 ```python

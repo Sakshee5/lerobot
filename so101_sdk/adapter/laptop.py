@@ -11,6 +11,16 @@ class LaptopSession:
         self.laptop = laptop
         self.closed = False
 
+    def adopt_rest(self) -> bool:
+        if self.closed:
+            raise ValueError("Inactive session")
+        return self.laptop.resting
+
+    def set_rest(self, enabled: bool) -> None:
+        if self.closed or type(enabled) is not bool:
+            raise ValueError("Inactive session or invalid rest mode")
+        self.laptop.set_rest(enabled)
+
     def latest(self, stream: str) -> tuple:
         if not self.closed:
             if stream == "camera.rgb":
@@ -43,7 +53,7 @@ class LaptopProvider:
     def describe(self) -> dict:
         speaker = self.laptop.speaker
         return {
-            "version": 1, "robot_id": "so101", "provider": "laptop",
+            "version": 1, "robot_id": "so101", "provider": "laptop", "rest_control": True,
             "resources": ["camera.rgb", "audio.input", "audio.output"],
             "streams": {
                 "camera.rgb": {"output": "bgr8.v1", "claims": {"camera.rgb": "read"}},
