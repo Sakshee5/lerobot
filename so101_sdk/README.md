@@ -4,25 +4,30 @@ This standalone Python package contains a kinematic SO-101 follower, a read-only
 
 Keep this `lerobot` checkout next to `behavior_controllers`. Follow the [controller setup](https://github.com/Sakshee5/robot-behavior-controllers/blob/main/docs/so101.md) for detector models and voice. The two projects share the independently installable `behavior_adapter` package and communicate over loopback. Each runs in its own environment.
 
-In the LeRobot checkout, prepare the simulator once, then start the service.
+Open PowerShell in `lerobot/so101_sdk/adapter`. This folder has a dedicated `uv` project. The first command creates `adapter/.venv` with editable installs of the local SDK and shared adapter package. Prepare the simulator once.
 
 ```powershell
-uv run --no-project --isolated --python 3.12 python so101_sdk/sim/setup_model.py
-npm.cmd --prefix so101_sdk/sim ci --ignore-scripts
-uv run --no-config --no-project --isolated --python 3.12 --with-editable ./so101_sdk --with-editable ../behavior_controllers/behavior_adapter robot serve so101/laptop
+uv run python ../sim/setup_model.py
+npm.cmd --prefix ../sim ci --ignore-scripts
 ```
 
-In the controller checkout, run `uv run --locked behaviors serve so101/laptop`. Open [Behavior Studio](http://127.0.0.1:8765/) and try Curious. The laptop session uses the webcam and speaker and sends microphone audio to OpenAI while awake. Stop the controller and then the service with Ctrl+C. The service listens on port 8764. The simulation viewer listens on 8766 while an arm session is open. Pass `--no-viewer` to run headless.
+Start the service from the same folder whenever you want to run the arm.
+
+```powershell
+uv run robot serve so101/laptop
+```
+
+Wait for `READY`. In a second terminal in `behavior_controllers`, run `uv run behaviors serve so101/laptop`. Open [Behavior Studio](http://127.0.0.1:8765/) and try Curious. [Explorer](http://127.0.0.1:8765/explorer) shows the complete behavior profile. The laptop session uses the webcam and speaker and sends microphone audio to OpenAI while awake. Stop the controller and then the service with Ctrl+C. The service listens on port 8764. The simulation viewer listens on 8766 while an arm session is open. Pass `--no-viewer` to run headless.
 
 ## Inspect the profile offline
 
-From the LeRobot checkout, run this command to see both providers without starting the viewer or opening any devices.
+From `lerobot/so101_sdk/adapter`, run this command to see both providers without starting the viewer or opening any devices.
 
 ```powershell
-uv run --no-config --no-project --isolated --python 3.12 --with-editable ./so101_sdk --with-editable ../behavior_controllers/behavior_adapter robot check so101/laptop
+uv run robot check so101/laptop
 ```
 
-The `providers` list contains the arm and laptop descriptions. Append `--output ../behavior_controllers/profiles/so101/laptop.manifest.json` to refresh the same document for offline Explorer. Live discovery also includes the simulator URL when the viewer is enabled.
+The `providers` list contains the arm and laptop descriptions. Append `--output ../../../behavior_controllers/profiles/so101/laptop.manifest.json` to refresh the same document for offline Explorer. Live discovery also includes the simulator URL when the viewer is enabled.
 
 ## Ownership
 
@@ -63,10 +68,10 @@ This model visualizes gestures. It does not simulate collisions, loads or motor 
 
 The [SDK adapter profile](adapter/profiles/so101/laptop.yaml) defaults to `arm: {type: simulated}`. The controller's separate behavior profile stays the same. The adapter reads the SDK profile on startup. Only a physical session imports LeRobot and opens the configured port. The viewer is exclusive to simulation.
 
-Use the SDK service's Python 3.12 environment with the optional hardware extra and this LeRobot checkout. Validate the profile from the LeRobot root without opening any devices.
+Use the SDK service's Python 3.12 environment with the optional hardware extra and this LeRobot checkout. Validate the profile from `lerobot/so101_sdk/adapter` without opening any devices.
 
 ```powershell
-uv run --no-config --no-project --isolated --python 3.12 --with-editable "./so101_sdk[hardware]" --with-editable . --with-editable ../behavior_controllers/behavior_adapter robot check so101/laptop
+uv run --extra hardware robot check so101/laptop
 ```
 
 For hardware, replace only the `arm` mapping in the SDK profile. Use your actual deployment values. These placeholders deliberately cannot run a robot.
@@ -107,9 +112,9 @@ Physical motion and stopping are unverified. Before playing gestures on a real a
 
 ## Offline tests
 
-From the LeRobot checkout, run the suite with simulation alone or include the real LeRobot driver with a mocked serial bus.
+From `lerobot/so101_sdk/adapter`, run the suite with simulation alone or include the real LeRobot driver with a mocked serial bus.
 
 ```powershell
-uv run --no-config --no-project --isolated --python 3.12 --with-editable ./so101_sdk --with-editable ../behavior_controllers/behavior_adapter python -m unittest discover -s so101_sdk/tests
-uv run --no-config --no-project --isolated --python 3.12 --with-editable "./so101_sdk[hardware]" --with-editable . --with-editable ../behavior_controllers/behavior_adapter python -m unittest discover -s so101_sdk/tests
+uv run python -m unittest discover -s ../tests
+uv run --extra hardware python -m unittest discover -s ../tests
 ```
