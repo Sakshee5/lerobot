@@ -1,16 +1,15 @@
 """Instant position feedback with LeRobot's joint names and gripper units."""
 
 from ..motions import NEUTRAL
-from . import Backend, JointRange
+from . import Backend
 
 # Rounded inward from the pinned SO-101 model's revolute limits.
 RANGES = {
-    "shoulder_pan": JointRange(-109, 109, -109, 109),
-    "shoulder_lift": JointRange(-100, 100, -100, 100),
-    "elbow_flex": JointRange(-96, 96, -96, 96),
-    "wrist_flex": JointRange(-94, 94, -94, 94),
-    "wrist_roll": JointRange(-157, 162, -157, 162),
-    "gripper": JointRange(-10, 100, 0, 100),
+    "shoulder_pan": (-109, 109),
+    "shoulder_lift": (-100, 100),
+    "elbow_flex": (-96, 96),
+    "wrist_flex": (-94, 94),
+    "wrist_roll": (-157, 162),
 }
 
 

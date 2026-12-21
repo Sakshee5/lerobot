@@ -7,7 +7,6 @@ from pathlib import Path
 import yaml
 
 from ..arm import Arm
-from ..backends import JointRange
 from ..backends.hardware import open_hardware, validate_hardware
 from ..laptop import Camera, Laptop, Microphone, Speaker
 from .arm import ArmProvider
@@ -22,30 +21,18 @@ def _read(path: Path) -> dict:
     except (OSError, yaml.YAMLError) as exc:
         raise ValueError(f"Cannot read {path}: {exc}") from exc
     if not isinstance(data, dict) or not all(isinstance(v, dict) for v in data.values()):
-        raise ValueError(f"Expected a mapping of device or joint settings in {path}")
+        raise ValueError(f"Expected a mapping of device settings in {path}")
     return data
 
 
-def _arm(options: dict, folder: Path, port: int | None) -> ArmProvider:
+def _arm(options: dict, port: int | None) -> ArmProvider:
     if options == {"type": "simulated"}:
         return ArmProvider(Arm(), port)
     if options.get("type") != "lerobot":
         raise ValueError("Expected type: simulated alone or a configured lerobot arm")
-    if options.keys() != {"type", "port", "robot_id", "calibration", "max_relative_target"}:
-        raise ValueError("A lerobot arm needs port, robot_id, calibration and max_relative_target")
-    filename = options["calibration"]
-    if not isinstance(filename, str) or not filename.strip():
-        raise ValueError("Expected a joint calibration file path")
-    try:
-        ranges = {name: JointRange(**axis) for name, axis in _read(folder / filename).items()}
-    except TypeError as exc:
-        raise ValueError("Each joint needs low_deg, high_deg, at_low and at_high") from exc
-    settings = {
-        "port": options["port"],
-        "robot_id": options["robot_id"],
-        "max_relative_target": options["max_relative_target"],
-        "ranges": ranges,
-    }
+    if options.keys() != {"type", "port", "robot_id", "max_relative_target"}:
+        raise ValueError("A lerobot arm needs port, robot_id and max_relative_target")
+    settings = {key: value for key, value in options.items() if key != "type"}
     validate_hardware(**settings)
     return ArmProvider(partial(open_hardware, **settings))
 
@@ -76,4 +63,4 @@ def load_profile(profile: str, *, viewer_port: int | None = None) -> list:
         microphone=Microphone(sample_rate=_rate(config["microphone"])),
         speaker=Speaker(sample_rate=_rate(config["speaker"])),
     )
-    return [_arm(config["arm"], path.parent, viewer_port), LaptopProvider(laptop)]
+    return [_arm(config["arm"], viewer_port), LaptopProvider(laptop)]

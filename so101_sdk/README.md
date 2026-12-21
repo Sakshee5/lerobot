@@ -62,6 +62,8 @@ Motion is sampled against a monotonic clock. Poll until completion before starti
 
 The [SO-101 follower model](https://github.com/TheRobotStudio/SO-ARM100/tree/141aea7bcac2744d92998e30268c413202a56f96/Simulation/SO101) is from TheRobotStudio. The setup script downloads its license alongside the assets. All six simulated joint values are angular degrees in the new-calibration URDF frame. The gripper angle is distinct from the normalized opening used by LeRobot.
 
+`arm.start("spin")` turns the base and rolls the wrist together for three cycles. Each cycle goes to (+54°, +90°), then (−54°, −90°), then back to the starting angles. These are gesture targets. Shoulder lift, elbow flex, wrist flex and jaw opening stay fixed.
+
 This model visualizes gestures. It does not simulate collisions, loads or motor dynamics.
 
 ## Optional physical follower
@@ -74,6 +76,8 @@ Use the SDK service's Python 3.12 environment with the optional hardware extra a
 uv run --extra hardware robot check so101/laptop
 ```
 
+Calibrate the follower with LeRobot first, using the ID and port for your device. For example, substitute your values in `uv run --extra hardware lerobot-calibrate --robot.type=so101_follower --robot.port=COM4 --robot.id=desk_arm`. Follow the [SO-101 calibration guide](https://huggingface.co/docs/lerobot/main/en/so101#calibration-video). Use the same LeRobot calibration directory and robot ID when running the SDK.
+
 For hardware, replace only the `arm` mapping in the SDK profile. Use your actual deployment values. These placeholders deliberately cannot run a robot.
 
 ```yaml
@@ -81,31 +85,22 @@ arm:
   type: lerobot
   port: <serial port>
   robot_id: <LeRobot calibration ID>
-  calibration: ranges.local.yaml
   max_relative_target: <verified numeric limit>
 ```
 
-The `calibration` path is relative to the SDK profile. It names a local mapping between model and motor coordinates, separate from LeRobot's saved motor calibration. Create a mapping for each of `shoulder_pan`, `shoulder_lift`, `elbow_flex`, `wrist_flex`, `wrist_roll` and `gripper` with these four numeric fields.
+Remove the old `calibration` key if upgrading. The SDK reads the calibration through LeRobot when the session opens. There is no separate ranges file. The five arm joints use LeRobot degrees directly. The gripper converts the model's −10° to 100° jaw interval to LeRobot's 0 to 100 opening scale. Verify joint directions and zero positions before enabling automatic gestures, especially if a previous mapping used offsets or reversed axes.
 
-```yaml
-shoulder_pan:
-  low_deg: <lower model angle>
-  high_deg: <upper model angle>
-  at_low: <follower reading at lower angle>
-  at_high: <follower reading at upper angle>
-```
-
-Invalid settings stop startup. Keep `*.local.yaml` files and the edited hardware profile out of commits. Restore `arm: {type: simulated}` to switch back. The laptop camera and audio configuration stays in place.
+The offline `check` command validates settings only. Keep the edited hardware profile out of commits. Restore `arm: {type: simulated}` to switch back. The laptop camera and audio configuration stays in place.
 
 After bench validation, replace `check` with `serve` and restart. A live session can trigger autonomous gestures, sleep transitions and audio capture. Opening the arm calls LeRobot's `connect(calibrate=False)`, which configures motors and can change torque. Closing the session stops active playback and disconnects. LeRobot disables torque on disconnect by default.
 
 ### Native Python API
 
-The adapter uses `so101_sdk.backends.hardware.open_hardware(port=..., robot_id=..., ranges=..., max_relative_target=...)`. You can also use this context manager independently of Behavior Controller. It yields the same `Arm` API as simulation.
+The adapter uses `so101_sdk.backends.hardware.open_hardware(port=..., robot_id=..., max_relative_target=...)`. You can also use this context manager independently of Behavior Controller. It yields the same `Arm` API as simulation.
 
 - Supply the port and ID of an already calibrated follower. The SDK checks for six stored calibration entries before connecting and checks the driver's calibration match after connecting.
-- Supply one `so101_sdk.backends.JointRange(low_deg, high_deg, at_low, at_high)` per joint. The first two numbers specify the verified travel interval in model degrees. The last two give corresponding LeRobot readings in order, accounting for offsets or reversed axes. Body joints use degrees. The gripper uses normalized opening from 0 to 100. Never substitute the simulator's model limits for measured ranges.
-- Choose a positive `max_relative_target` up to 5. LeRobot applies this per command in degrees or gripper percentage points. Speed, torque and collision checks need separate validation.
+- The SDK checks each keyframe against the degree interval from LeRobot's saved encoder endpoints and motor resolution. The simulator's joint limits apply only to simulation. Encoder travel alone cannot establish mechanical clearance.
+- Choose a verified positive `max_relative_target`. LeRobot applies this per command in degrees or gripper percentage points. Speed, torque and collision checks need separate validation.
 - Poll regularly to send interpolated targets. State reads never advance physical motion. Playback checks measured positions at completion, with a one-degree model tolerance and a two-second settling allowance. Cancellation requests a hold at the measured pose. A failed command or timeout blocks further motion until a new hardware session.
 
 Physical motion and stopping are unverified. Before playing gestures on a real arm, verify joint directions, range mapping, timing, feedback and stop behavior on the bench. A software hold requires a working connection.

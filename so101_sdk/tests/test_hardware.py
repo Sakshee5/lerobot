@@ -5,16 +5,14 @@ import unittest
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, patch
 
 import yaml
 
 from so101_sdk import Arm
 from so101_sdk.adapter import ArmProvider, load_profile
-from so101_sdk.backends import Backend, JointRange
 from so101_sdk.backends.hardware import open_hardware
-from so101_sdk.backends.simulation import RANGES
 from so101_sdk.motions import JOINTS, NEUTRAL
 
 
@@ -22,21 +20,23 @@ class HardwareTests(unittest.TestCase):
     """Exercise physical session lifecycle and motion failures with a fake follower."""
 
     def setUp(self) -> None:
-        """Use reversed shoulder pan and a nonidentity gripper conversion."""
+        """Model LeRobot degree feedback and normalized jaw opening."""
         self.now = 0.0
-        self.ranges = {
-            **RANGES,
-            "shoulder_pan": JointRange(-70, 70, 75, -65),
-            "gripper": JointRange(0, 50, 0, 100),
-        }
         self.options = {
             "port": "mock-port",
             "robot_id": "fixture",
-            "ranges": self.ranges,
             "max_relative_target": 2,
         }
-        self.robot = Mock(is_connected=True, is_calibrated=True, calibration=dict.fromkeys(JOINTS))
-        self.position = Backend(self.robot, self.ranges).action(NEUTRAL)
+        self.robot = Mock(is_connected=True, is_calibrated=True)
+        self.robot.bus.motors = {
+            name: SimpleNamespace(id=i, model="sts3215") for i, name in enumerate(JOINTS, 1)
+        }
+        self.robot.bus.resolution.return_value = 4096
+        self.robot.calibration = {
+            name: SimpleNamespace(id=i, range_min=500, range_max=3500) for i, name in enumerate(JOINTS, 1)
+        }
+        self.position = {f"{name}.pos": value for name, value in asdict(NEUTRAL).items()}
+        self.position["gripper.pos"] = (NEUTRAL.gripper + 10) * 100 / 110
         self.robot.get_observation.side_effect = self.position.copy
         self.robot.send_action.side_effect = self.apply_action
         self.driver = ModuleType("lerobot.robots.so_follower")
@@ -63,14 +63,11 @@ class HardwareTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         folder = Path(temp.name) / "so101"
         folder.mkdir()
-        calibration = folder / "ranges.local.yaml"
-        calibration.write_text(yaml.safe_dump({name: asdict(axis) for name, axis in self.ranges.items()}))
         return folder / "laptop.yaml", {
             "arm": {
                 "type": "lerobot",
                 "port": "mock-port",
                 "robot_id": "fixture",
-                "calibration": calibration.name,
                 "max_relative_target": 2,
             },
             "camera": {"type": "webcam", "device": 1},
@@ -99,17 +96,15 @@ class HardwareTests(unittest.TestCase):
             self.robot.disconnect.assert_called_once()
 
     def test_invalid_profile_never_opens_a_device(self) -> None:
-        """Reject unknown modes and missing, incomplete or invalid calibration without fallback."""
+        """Reject unknown modes and legacy calibration overrides without fallback."""
         path, config = self._deployment()
-        (path.parent / "partial.yaml").write_text("gripper: {}")
         with patch("so101_sdk.adapter.profile.PROFILES", path.parent.parent):
             for change in (
                 {"type": "simulated"},
                 {"type": "auto"},
                 {"port": None},
                 {"max_relative_target": 0},
-                {"calibration": "missing.yaml"},
-                {"calibration": "partial.yaml"},
+                {"calibration": "ranges.local.yaml"},
             ):
                 path.write_text(yaml.safe_dump({**config, "arm": {**config["arm"], **change}}))
                 with self.subTest(change=change), self.assertRaises(ValueError):
@@ -152,8 +147,8 @@ class HardwareTests(unittest.TestCase):
                     expected = simulated.latest_state()[1]["joints_deg"]
                     for name in JOINTS:
                         self.assertAlmostEqual(joints[name], expected[name])
-                    self.assertAlmostEqual(self.position["shoulder_pan.pos"], 5 - expected["shoulder_pan"])
-                    self.assertAlmostEqual(self.position["gripper.pos"], 2 * expected["gripper"])
+                    self.assertAlmostEqual(self.position["shoulder_pan.pos"], expected["shoulder_pan"])
+                    self.assertAlmostEqual(self.position["gripper.pos"], (expected["gripper"] + 10) / 1.1)
                 self.assertEqual(real.poll()["status"], "completed")
                 self.assertEqual(session.latest("body.posture")[1], {"is_neutral": True})
         self.robot.disconnect.assert_called_once()
@@ -164,7 +159,7 @@ class HardwareTests(unittest.TestCase):
         with open_hardware(**self.options) as arm:
             arm.clock = lambda: self.now
             motion = arm.start("stand")
-            self.assertAlmostEqual(motion.start.shoulder_pan, -11)
+            self.assertAlmostEqual(motion.start.shoulder_pan, 16)
             self.now = 0.4
             arm.latest_state()
             self.robot.send_action.assert_not_called()
@@ -227,8 +222,6 @@ class HardwareTests(unittest.TestCase):
             ("robot_id", ""),
             ("max_relative_target", 0),
             ("max_relative_target", float("nan")),
-            ("ranges", {}),
-            ("ranges", {**RANGES, "gripper": JointRange(0, 50, 0, 101)}),
         ):
             with (
                 self.subTest(key=key),
@@ -240,9 +233,31 @@ class HardwareTests(unittest.TestCase):
 
     def test_path_is_validated_before_first_write(self) -> None:
         """Reject an unreachable intermediate pose before starting the gesture."""
-        self.ranges["gripper"] = JointRange(0, 15, 0, 30)
+        self.robot.calibration["elbow_flex"].range_max = 1000
         with open_hardware(**self.options) as arm, self.assertRaises(ValueError):
             arm.start("excited")
+        self.robot.send_action.assert_not_called()
+
+    def test_spin_checks_both_calibrated_axes_before_moving(self) -> None:
+        for joint in ("wrist_roll", "shoulder_pan"):
+            with self.subTest(joint=joint), patch.object(self.robot.calibration[joint], "range_max", 1500):
+                with open_hardware(**self.options) as arm, self.assertRaisesRegex(ValueError, joint):
+                    arm.start("spin")
+        self.robot.send_action.assert_not_called()
+
+    def test_invalid_calibration_rejected_before_connection(self) -> None:
+        for key, value in (("range_min", 3500), ("range_max", 4096), ("id", 7)):
+            with self.subTest(key=key), patch.object(self.robot.calibration["gripper"], key, value):
+                with self.assertRaisesRegex(RuntimeError, "calibration"), open_hardware(**self.options):
+                    self.fail()
+        self.robot.connect.assert_not_called()
+
+    def test_driver_uses_its_own_resolution_and_relative_target(self) -> None:
+        self.robot.bus.resolution.return_value = 8192
+        with open_hardware(**{**self.options, "max_relative_target": 6}) as arm:
+            self.assertEqual(self.driver.SO101FollowerConfig.call_args.kwargs["max_relative_target"], 6.0)
+            with self.assertRaisesRegex(ValueError, "wrist_roll"):
+                arm.start("spin")
         self.robot.send_action.assert_not_called()
 
     def test_bad_feedback_prevents_motion_and_disconnects(self) -> None:

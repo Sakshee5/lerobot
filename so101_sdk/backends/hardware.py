@@ -1,19 +1,22 @@
 """Explicit, SDK-only access to a previously calibrated LeRobot SO-101 follower."""
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator
 from contextlib import contextmanager
 from math import isfinite
+from typing import TYPE_CHECKING
 
 from ..arm import Arm
 from ..motions import JOINTS
-from . import Backend, JointRange, validate_ranges
+from . import Backend
+
+if TYPE_CHECKING:
+    from lerobot.robots.so_follower import SO101Follower
 
 
 def validate_hardware(
     *,
     port: str,
     robot_id: str,
-    ranges: Mapping[str, JointRange],
     max_relative_target: float,
 ) -> None:
     """Validate the explicit hardware selection without requiring a driver."""
@@ -24,10 +27,26 @@ def validate_hardware(
     if (
         type(max_relative_target) not in (int, float)
         or not isfinite(max_relative_target)
-        or not 0 < max_relative_target <= 5
+        or max_relative_target <= 0
     ):
-        raise ValueError("Expected a positive relative target limit of at most 5 follower units")
-    validate_ranges(ranges)
+        raise ValueError("Expected a positive LeRobot max_relative_target")
+
+
+def _body_limits(robot: "SO101Follower") -> dict[str, tuple[float, float]]:
+    """Preflight poses against the saved LeRobot calibration in use_degrees mode."""
+    if set(robot.calibration) != set(JOINTS):
+        raise RuntimeError("Missing or incomplete SO-101 calibration")
+    limits = {}
+    for name, calibration in robot.calibration.items():
+        motor = robot.bus.motors[name]
+        last_tick = robot.bus.resolution(motor.model) - 1
+        if calibration.id != motor.id or not 0 <= calibration.range_min < calibration.range_max <= last_tick:
+            raise RuntimeError(f"Invalid LeRobot calibration for {name}")
+        if name != "gripper":
+            # LeRobot centers degrees on the midpoint of the recorded encoder interval.
+            half_span = (calibration.range_max - calibration.range_min) * 180 / last_tick
+            limits[name] = (-half_span, half_span)
+    return limits
 
 
 @contextmanager
@@ -35,11 +54,10 @@ def open_hardware(
     *,
     port: str,
     robot_id: str,
-    ranges: Mapping[str, JointRange],
     max_relative_target: float,
 ) -> Iterator[Arm]:
     """Open one known follower. Never discover a port or run interactive calibration."""
-    validate_hardware(port=port, robot_id=robot_id, ranges=ranges, max_relative_target=max_relative_target)
+    validate_hardware(port=port, robot_id=robot_id, max_relative_target=max_relative_target)
 
     # Only hardware installations need the LeRobot ML and serial dependencies.
     try:
@@ -51,9 +69,7 @@ def open_hardware(
         port=port, id=robot_id, use_degrees=True, max_relative_target=float(max_relative_target)
     )
     robot = SO101Follower(config)
-    backend = Backend(robot, ranges)
-    if set(robot.calibration) != set(JOINTS):
-        raise RuntimeError("Missing or incomplete SO-101 calibration")
+    backend = Backend(robot, _body_limits(robot))
     try:
         robot.connect(calibrate=False)
         if not robot.is_calibrated:

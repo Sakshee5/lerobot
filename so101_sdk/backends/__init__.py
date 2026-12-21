@@ -1,8 +1,7 @@
 """Translate model degrees to the six LeRobot position features."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass
-from math import isclose, isfinite
+from math import isfinite
 from typing import Protocol
 
 from ..motions import JOINTS, Pose
@@ -20,75 +19,46 @@ class Follower(Protocol):
         ...
 
 
-@dataclass(frozen=True)
-class JointRange:
-    """Two measured endpoints in model degrees and corresponding follower units."""
-
-    low_deg: float
-    high_deg: float
-    at_low: float
-    at_high: float
-
-    def __post_init__(self) -> None:
-        """Reject nonfinite or degenerate calibration endpoints."""
-        values = self.low_deg, self.high_deg, self.at_low, self.at_high
-        if not all(type(v) in (float, int) and isfinite(v) for v in values):
-            raise ValueError("Expected finite joint endpoints")
-        if self.low_deg >= self.high_deg or self.at_low == self.at_high:
-            raise ValueError("Invalid joint range")
-
-    @property
-    def scale(self) -> float:
-        """Return signed follower units per model degree."""
-        return (self.at_high - self.at_low) / (self.high_deg - self.low_deg)
-
-    def encode(self, angle: float) -> float:
-        """Map a model angle into the verified follower interval."""
-        if not self.low_deg <= angle <= self.high_deg:
-            raise ValueError(f"Target outside verified range: {angle}")
-        return self.at_low + (angle - self.low_deg) * self.scale
-
-    def decode(self, value: float) -> float:
-        """Convert measured follower units back to model degrees."""
-        if type(value) not in (float, int) or not min(self.at_low, self.at_high) <= value <= max(
-            self.at_low, self.at_high
-        ):
-            raise ValueError(f"Observation outside verified range: {value}")
-        angle = self.low_deg + (value - self.at_low) / self.scale
-        return min(self.high_deg, max(self.low_deg, angle))
-
-
-def validate_ranges(ranges: Mapping[str, JointRange]) -> None:
-    """Check a full mapping before constructing or connecting a follower."""
-    if set(ranges) != set(JOINTS):
-        raise ValueError("Expected ranges for all six SO-101 joints")
-    for name, axis in ranges.items():
-        if name == "gripper":
-            if not all(0 <= value <= 100 for value in (axis.at_low, axis.at_high)):
-                raise ValueError("LeRobot gripper positions must be between 0 and 100")
-        elif not isclose(abs(axis.scale), 1.0):
-            raise ValueError(f"Expected calibrated degrees for {name}")
+# The URDF models jaw opening in degrees. LeRobot presents it as a percentage.
+GRIPPER_CLOSED = -10.0
+GRIPPER_OPEN = 100.0
 
 
 class Backend:
-    """Translate between gesture poses and the follower's position features."""
+    """Pass body angles through in degrees and convert only the gripper's units."""
 
     simulated = False
 
-    def __init__(self, follower: Follower, ranges: Mapping[str, JointRange]):
-        """Require calibrated degrees on body joints and normalized gripper readings."""
-        validate_ranges(ranges)
-        self.ranges = dict(ranges)
+    def __init__(self, follower: Follower, limits: Mapping[str, tuple[float, float]]):
+        """Accept the five body joint intervals from simulation or LeRobot."""
+        if set(limits) != set(JOINTS) - {"gripper"}:
+            raise ValueError("Expected the five SO-101 body joints")
+        self.limits = {**limits, "gripper": (GRIPPER_CLOSED, GRIPPER_OPEN)}
         self.follower = follower
 
+    def _check(self, pose: Pose) -> None:
+        for name, (low, high) in self.limits.items():
+            angle = getattr(pose, name)
+            if not low <= angle <= high:
+                raise ValueError(f"{name} outside calibrated range: {angle}")
+
     def action(self, pose: Pose) -> dict[str, float]:
-        """Encode a complete pose before any write."""
-        return {f"{name}.pos": axis.encode(getattr(pose, name)) for name, axis in self.ranges.items()}
+        """Check the complete pose before any write."""
+        self._check(pose)
+        action = {f"{name}.pos": getattr(pose, name) for name in JOINTS}
+        action["gripper.pos"] = (pose.gripper - GRIPPER_CLOSED) * 100 / (GRIPPER_OPEN - GRIPPER_CLOSED)
+        return action
 
     def read(self) -> Pose:
         """Read measured positions independently of the last command."""
         obs = self.follower.get_observation()
-        return Pose(**{name: axis.decode(obs[f"{name}.pos"]) for name, axis in self.ranges.items()})
+        values = {name: obs[f"{name}.pos"] for name in JOINTS}
+        if any(type(v) not in (float, int) or not isfinite(v) for v in values.values()):
+            raise ValueError("Invalid SO-101 feedback")
+        values["gripper"] = GRIPPER_CLOSED + values["gripper"] * (GRIPPER_OPEN - GRIPPER_CLOSED) / 100
+        pose = Pose(**values)
+        self._check(pose)
+        return pose
 
     def move(self, pose: Pose) -> None:
         """Issue a target without assuming it was reached."""
