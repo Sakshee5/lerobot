@@ -103,24 +103,54 @@ Run `uv run --extra hardware robot check so101/robot` to validate the settings o
 
 ### Start and stop Studio
 
-Start `uv run --extra hardware robot serve so101/robot`. Wait for `READY`, then run `uv run behaviors serve so101/robot` from `robot-behavior-controllers`. **Connecting the controller starts motion.** The unloaded arm can start in any stationary pose within its calibration with torque off. Verify a clear path to Neutral before connecting. The SDK checks the motor status and position mode, validates the shutdown targets, and preloads and verifies the current encoder readings before enabling torque. It then moves directly to Neutral. The servos hold the last target between gestures. The software cannot detect obstacles or self-collisions.
+Start `uv run --extra hardware robot serve so101/robot`. Wait for `READY`, then run `uv run behaviors serve so101/robot` from `robot-behavior-controllers`. **Connecting the controller starts motion.** The unloaded arm can start in any stationary pose within its calibration with torque off. Verify a clear path to Neutral before connecting. The SDK checks the motor status and position mode, validates the shutdown targets, and sends the measured pose as the first target. This first write can already enable torque. The SDK verifies the targets and checks that the arm stayed still before proceeding to Neutral. The servos hold the last target between gestures. The software cannot detect obstacles or self-collisions.
 
 Stop the controller first with Ctrl+C. Closing the browser leaves the controller running. A normal session close cancels active motion, follows the two Droop keyframes at parking speed and continues to the taught `park_ticks` pose, independent of the startup pose. Before releasing torque the SDK checks five times over at least 0.2 seconds that every joint is within 11 encoder counts of park and within two counts of the initial settling reading. Wait for parking and controller exit before stopping the SDK. The Studio Droop button alone keeps torque on.
 
 The readings verify joint position only. **The support must be in place and bearing the arm at park.** Encoders cannot detect a missing or displaced support.
 
-Startup and parking use a smooth reference trajectory with a peak speed of 18 model degrees per second. If any joint lags by more than 1.5°, the reference waits for feedback. A tracking error over 5° or a delay of more than two seconds beyond the planned duration stops the transition. These checks apply to startup and parking. Each gesture has its own timing.
+Startup and parking share a smooth trajectory with a peak speed of 18 model degrees per second. Above 1.25° of tracking error, the SDK gradually slows all six axes together. It filters speed changes over 100 ms and limits each step to the remaining margin below 2° of error. At 2° it waits for feedback. Error above 5° immediately faults the transition.
+
+Each transition starts with its planned duration plus two seconds to reach the final command. During startup only, each 0.1° reduction in the worst remaining error gives the arm at least two seconds to keep advancing, up to 17 seconds of total travel. Parking keeps its original deadline.
+
+After the final command, the SDK looks for five consecutive readings within 1° on every axis. If the elbow has moved toward Neutral but holds slightly short after two seconds, startup also accepts up to 1.5° of elbow error. All five readings must then meet the Neutral limits and stay within 0.18° of the first sample. The other joints still require 1°. The physical Neutral flag uses those same angular limits. Parking always requires the full 1° check.
+
+### Gesture feedback and recovery
+
+At the end of a gesture segment the physical arm advances immediately when all six joints are within 1° of the target. For errors up to 1.5°, the SDK also accepts five or more stable readings spanning at least 80 ms. Readings must stay within 0.18° of the first sample, with no gaps over 100 ms. The SDK checks motor status, torque, position mode and calibration before accepting the offset.
+
+The SDK compares consecutive targets joint by joint. An axis with a changed target that starts more than 1.5° away and finishes outside 1° must move at least 0.1° closer. An unchanged joint or one already within tolerance can stay still. A repeated pose, such as the lean in Curious, counts stable readings during the hold and still runs for its full duration.
+
+A stable miss of up to 2° that meets the applicable progress checks fails only the gesture at its deadline if the arm can confirm a hold. The SDK holds the measured position and verifies five raw readings against the hold target and the first reading, within two encoder counts. If those checks pass, the next gesture and normal shutdown remain available. A stall, unstable timeout, larger error, failed motor check, driver failure during playback or unverified hold faults the session and blocks automatic parking. Keep clear and arrange supported recovery in that case.
 
 If the arm faults or cannot verify parking, the SDK reports an error and does not intentionally release a suspended arm. **Torque may remain on even after the connection closes.** Keep clear, use the physical stop if necessary, and arrange supported recovery before restarting. Power loss, a broken link or a killed process can prevent parking.
 
+### Measure a physical session
+
+From `lerobot/so101_sdk`, start the SDK with an output path in an existing directory. The following command uses the ignored build directory.
+
+```sh
+mkdir -p build
+uv run --extra hardware robot serve so101/robot --measurements build/motion.jsonl
+```
+
+The SDK opens the file in append mode when the controller opens the arm session, before enabling torque. Use the normal controller command and shutdown sequence above. The trace uses existing feedback and commands, with no additional motor I/O. Each JSON line records one event.
+
+- `start` gives the gesture or transition name and its planned duration. Startup, the two shutdown Droop segments and the final move to park have separate records.
+- `read` and `write` include elapsed seconds, follower call time in milliseconds and the six joint angles in model degrees. Writes use the targets LeRobot reports sending. Call times include driver overhead and any retries. They exclude separate status and torque checks.
+- `keyframe` compares the goal with the feedback that satisfied it. `wait_s` counts the extra time between the first poll due at the endpoint and confirmation, including the settling checks for startup and parking.
+- `end` reports completion, cancellation or failure, elapsed and planned seconds, command rate and longest gap, mean read and write times, and peak absolute joint error against the most recent command. A peak during motion differs from the error at a settled keyframe. A completed park move still requires separate raw position verification before torque release.
+
+The SDK flushes the trace after each motion. An invalid output path prevents connection. A write failure during the session disables logging and leaves the motor lifecycle running.
+
 ### Native Python API
 
-The adapter uses `so101_sdk.backends.hardware.open_hardware(port=..., robot_id=..., park_ticks=...)`. You can also use this context manager independently of Behavior Controller. It yields the same `Arm` API as simulation.
+The adapter uses `so101_sdk.backends.hardware.open_hardware(port=..., robot_id=..., park_ticks=...)`. Pass `measurements=Path("motion.jsonl")` to record a trace. You can also use this context manager independently of Behavior Controller. It yields the same `Arm` API as simulation.
 
 - Supply the port and ID of an already calibrated follower. The SDK checks for six stored calibration entries before connecting and checks the driver's calibration match after connecting.
 - The SDK checks each keyframe against the degree interval from LeRobot's saved encoder endpoints and motor resolution. The simulator's joint limits apply only to simulation. Encoder travel alone cannot establish mechanical clearance.
 - Omitting `max_relative_target` uses LeRobot’s default (`None`). Gesture targets follow the simulator’s interpolation and timing without a per-command cap. A positive value opts into a limit in degrees or gripper percentage points per command.
-- Poll regularly to send interpolated targets. State reads never advance physical motion. A polling gap longer than 100 ms advances the trajectory by at most 100 ms to avoid a sudden jump on resume. If a limit is configured, each step scales the axes together. Each keyframe waits for all six measured angles to be within one model degree before starting the next segment. A segment gets its planned duration plus two seconds, extended while feedback closes the remaining gap. Physical playback reports elapsed time, which can exceed the simulator duration. Cancellation holds the measured pose. A failed command or stall blocks further motion until a new hardware session.
+- Poll regularly to send interpolated targets. State reads never advance physical motion. A polling gap longer than 100 ms advances the trajectory by at most 100 ms to avoid a sudden jump on resume. If a limit is configured, each step scales the axes together. A segment gets its planned duration plus two seconds, extended while feedback closes the remaining gap. Physical playback reports elapsed time, which can exceed the simulator duration. Cancellation holds the measured pose. See [Gesture feedback and recovery](#gesture-feedback-and-recovery) for the keyframe checks and fault handling.
 
 Physical motion and stopping are unverified. Before playing gestures on a real arm, verify joint directions, range mapping, timing, feedback and stop behavior on the bench. A software hold requires a working connection.
 

@@ -7,8 +7,7 @@ from time import monotonic
 
 from .backends import Backend
 from .backends.simulation import Simulation
-from .motions import NEUTRAL
-from .playback import Playback, TrackedPlayback
+from .playback import KeyframeMiss, Playback, TrackedPlayback
 
 
 class Arm:
@@ -26,7 +25,7 @@ class Arm:
 
     @property
     def faulted(self) -> bool:
-        """A failed movement requires manual recovery before further travel."""
+        """A hardware fault or an unconfirmed stop requires manual recovery."""
         return self._fault
 
     def set_rest(self, enabled: bool) -> None:
@@ -36,6 +35,12 @@ class Arm:
                 self.stop()
             self.resting = enabled
 
+    def _finish(self, motion: Playback, status: str, error: Exception | None = None) -> None:
+        self.active = None
+        motion.status = status
+        if self.backend.measurements:
+            self.backend.measurements.end(status, error)
+
     def _advance(self) -> None:
         """Advance one sample under the arm lock. Only poll() drives physical motion."""
         motion = self.active
@@ -43,18 +48,20 @@ class Arm:
             return
         try:
             if motion._advance(self.clock()):
-                motion.status = "completed"
-                self.active = None
-        except Exception:
-            self.active = None
-            motion.status = "failed"
+                self._finish(motion, "completed")
+        except Exception as exc:
             self._fault = True
             try:
                 self.backend.hold()
+                if isinstance(exc, KeyframeMiss):
+                    self.backend.check_gesture_health(holding=True)
+                    self._fault = False
             except Exception as hold_error:
                 raise RuntimeError(
                     "Arm motion failed and position hold could not be confirmed"
                 ) from hold_error
+            finally:
+                self._finish(motion, "failed", exc)
             raise
 
     def start(self, name: str, arguments: dict | None = None) -> Playback:
@@ -76,6 +83,13 @@ class Arm:
             # Reject the entire path before issuing the first command.
             for _, pose in motion.path:
                 self.backend.action(pose)
+            try:
+                self.backend.check_gesture_health()
+            except Exception:
+                self._fault = True
+                raise
+            if self.backend.measurements:
+                self.backend.measurements.begin(name, None if name == "sway" else motion.duration)
             self.active = motion
             return motion
 
@@ -87,7 +101,7 @@ class Arm:
             pose = self.backend.read()
             return self.clock(), {
                 "joints_deg": asdict(pose),
-                "is_neutral": pose.distance(NEUTRAL) <= (1e-8 if self.simulated else 1.0),
+                "is_neutral": self.backend.is_neutral(pose),
                 "motion": self.active.name if self.active else None,
             }
 
@@ -96,11 +110,12 @@ class Arm:
         with self.lock:
             if self.simulated:
                 self._advance()
-            if self.active:
-                self.active.status = "cancelled"
-                self.active = None
+            motion = self.active
+            if motion:
                 try:
                     self.backend.hold()
-                except Exception:
+                except Exception as exc:
                     self._fault = True
+                    self._finish(motion, "failed", exc)
                     raise
+                self._finish(motion, "cancelled")

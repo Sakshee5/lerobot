@@ -3,15 +3,26 @@
 from collections.abc import Iterator
 from contextlib import contextmanager
 from math import isfinite
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..arm import Arm
+from ..measurements import record
 from ..motions import JOINTS
 from . import Backend
-from .parking import powered_session, stationary_ticks
+from .parking import check_gesture_health, powered_session, stationary_ticks
 
 if TYPE_CHECKING:
     from lerobot.robots.so_follower import SO101Follower
+
+
+class HardwareBackend(Backend):
+    """Use the connected follower's raw registers for independent motor checks."""
+
+    follower: "SO101Follower"
+
+    def check_gesture_health(self, *, holding: bool = False) -> None:
+        check_gesture_health(self.follower, holding=holding)
 
 
 def _validate_device(port: str, robot_id: str) -> None:
@@ -72,7 +83,7 @@ def _connected(port: str, robot_id: str, max_relative_target: float | None) -> I
         disable_torque_on_disconnect=False,
     )
     robot = SO101Follower(config)
-    backend = Backend(robot, _body_limits(robot), max_relative_target=max_relative_target)
+    backend = HardwareBackend(robot, _body_limits(robot), max_relative_target=max_relative_target)
     # Follower.connect() enables torque during configuration, before we can check
     # calibration or preload the starting goals. Use the configured bus directly.
     robot.bus.connect()
@@ -100,11 +111,13 @@ def open_hardware(
     robot_id: str,
     park_ticks: dict[str, int],
     max_relative_target: float | None = None,
+    measurements: Path | None = None,
 ) -> Iterator[Arm]:
     """Open one known follower. Never discover a port or run interactive calibration."""
     validate_hardware(port=port, robot_id=robot_id, max_relative_target=max_relative_target, park_ticks=park_ticks)
 
     limit = None if max_relative_target is None else float(max_relative_target)
-    with _connected(port, robot_id, limit) as (robot, backend):
+    with record(measurements) as trace, _connected(port, robot_id, limit) as (robot, backend):
+        backend.measurements = trace
         with powered_session(robot, backend, park_ticks) as arm:
             yield arm

@@ -7,6 +7,9 @@ from .motions import JOINTS, Pose, frames
 if TYPE_CHECKING:
     from .arm import Arm
 
+_STABLE_TOLERANCE = 1.5
+_RECOVERABLE_ERROR = 2.0
+
 
 def _tangents(start: Pose, path: list[tuple[float, Pose]], loop: bool) -> list[tuple[float, ...]]:
     """Carry velocity across beats only while the joint keeps moving in the same direction."""
@@ -88,6 +91,10 @@ class Playback:
                 self.arm.stop()
 
 
+class KeyframeMiss(TimeoutError):
+    """A stable, bounded gesture miss that still requires a verified hold."""
+
+
 class TrackedPlayback(Playback):
     """Keep each physical keyframe active until the follower reaches it."""
 
@@ -99,16 +106,58 @@ class TrackedPlayback(Playback):
 
     def _begin_segment(self, now: float, actual: Pose) -> None:
         seconds, endpoint = self.path[self.index]
+        previous = self.path[self.index - 1][1] if self.index else self.start
         self.segment_start = now
+        self.wait_since: float | None = None
+        self.holding_pose = previous == endpoint
+        # A held axis can inherit the accepted offset from the preceding keyframe.
+        self.required_progress: dict[str, float] = {}
+        for key in JOINTS:
+            target = getattr(endpoint, key)
+            initial = abs(getattr(actual, key) - target)
+            if target != getattr(previous, key) and initial > _STABLE_TOLERANCE:
+                self.required_progress[key] = initial
+        self.stable_count = 0
         self.best_error = actual.distance(endpoint)
         self.deadline = now + seconds + 2.0
+
+    def _settled_near(self, now: float, measured: Pose, endpoint: Pose) -> bool:
+        """Check stable feedback and progress only where the segment requires travel."""
+        error = measured.distance(endpoint)
+        if error > _RECOVERABLE_ERROR:
+            self.stable_count = 0
+            return False
+        for key, initial in self.required_progress.items():
+            remaining = abs(getattr(measured, key) - getattr(endpoint, key))
+            if remaining > 1.0 and initial - remaining < 0.1:
+                self.stable_count = 0
+                return False
+
+        within_tolerance = error <= _STABLE_TOLERANCE
+        if (
+            not self.stable_count
+            or now - self.last_sample > 0.1
+            or within_tolerance != self.within_tolerance
+            or measured.distance(self.stable_pose) > 0.18
+        ):
+            self.stable_pose = measured
+            self.stable_since = now
+            self.within_tolerance = within_tolerance
+            self.stable_count = 0
+        self.last_sample = now
+        self.stable_count += 1
+        return self.stable_count >= 5 and now - self.stable_since >= 0.08
 
     def _advance(self, now: float) -> bool:
         backend = self.arm.backend
         actual = backend.read()
         seconds, endpoint = self.path[self.index]
         if now > self.deadline:
-            raise TimeoutError(f"Follower stalled during {self.name} at keyframe {self.index + 1}")
+            joint = max(JOINTS, key=lambda k: abs(getattr(actual, k) - getattr(endpoint, k)))
+            detail = f"{self.name} at keyframe {self.index + 1}, {joint} error {actual.distance(endpoint):.2f}°"
+            if self.wait_since is not None and self.stable_count and self._settled_near(now, actual, endpoint):
+                raise KeyframeMiss(f"Missed target during {detail}")
+            raise TimeoutError(f"Follower stalled during {detail}")
 
         # A paused controller must not jump straight to a distant target on resume.
         previous = self.last_poll
@@ -121,6 +170,8 @@ class TrackedPlayback(Playback):
             self.best_error = error
             self.deadline = max(self.deadline, now + 2.0)
 
+        if at_end and self.wait_since is None:
+            self.wait_since = now
         target = endpoint if at_end else self._segment(self.index, now - self.segment_start)
         # Scale all axes together before the driver would clip them independently.
         # A model degree of gripper travel is less than one percentage point.
@@ -128,15 +179,23 @@ class TrackedPlayback(Playback):
         if limit is not None:
             step = actual.distance(target)
             if step > limit:
+                self.stable_count = 0
                 backend.move(actual.interpolate(target, limit / step))
                 return False
         backend.move(target)
         if not at_end:
+            # The entire hold is already at its endpoint. Count that time once.
+            if self.holding_pose:
+                self._settled_near(now, actual, endpoint)
             return False
         measured = backend.read()
         if measured.distance(endpoint) > 1.0:
-            return False
+            if not self._settled_near(now, measured, endpoint) or not self.within_tolerance:
+                return False
+            backend.check_gesture_health()
 
+        if backend.measurements and self.wait_since is not None:
+            backend.measurements.keyframe(self.index + 1, seconds, now - self.wait_since, measured, endpoint)
         self.index += 1
         if self.index == len(self.path):
             if self.name != "sway":

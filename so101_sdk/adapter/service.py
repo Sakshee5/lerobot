@@ -1,6 +1,7 @@
 """Serve one SO-101 deployment through the shared loopback protocol."""
 
 import argparse
+from pathlib import Path
 
 import yaml
 from behavior_adapter import RobotServer, write_manifest
@@ -24,6 +25,7 @@ def main() -> None:
     serve.add_argument("--port", type=int, default=8764)
     serve.add_argument("--viewer-port", type=int, default=8766)
     serve.add_argument("--no-viewer", action="store_true")
+    serve.add_argument("--measurements", type=Path, help="Append physical motion measurements to a JSONL file")
     args = parser.parse_args()
     try:
         if args.command == "read-park":
@@ -32,7 +34,8 @@ def main() -> None:
         viewer = args.viewer_port if args.command == "serve" and not args.no_viewer else None
         if viewer is not None and (viewer == args.port or not 0 < viewer <= 65535):
             raise ValueError("Choose a valid viewer port distinct from the service port")
-        providers = load_profile(args.profile, viewer_port=viewer)
+        measurements = args.measurements if args.command == "serve" else None
+        providers = load_profile(args.profile, viewer_port=viewer, measurements=measurements)
         robot, config = args.profile.split("/")
         if args.command == "check":
             write_manifest(args.output, robot, config, providers)

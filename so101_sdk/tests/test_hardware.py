@@ -1,5 +1,6 @@
 """Exercise the public LeRobot boundary without importing drivers or opening a port."""
 
+import json
 import sys
 import unittest
 from dataclasses import asdict
@@ -16,7 +17,7 @@ from so101_sdk.adapter import ArmProvider, load_profile
 from so101_sdk.adapter.profile import PROFILES
 from so101_sdk.backends.hardware import open_hardware, read_park
 from so101_sdk.motions import DROOP, JOINTS, NEUTRAL, STAND, frames
-from so101_sdk.playback import Playback
+from so101_sdk.playback import KeyframeMiss, Playback
 
 
 class HardwareTests(unittest.TestCase):
@@ -32,6 +33,7 @@ class HardwareTests(unittest.TestCase):
             "park_ticks": dict.fromkeys(JOINTS, 1200),
         }
         self.robot = Mock(is_connected=True, is_calibrated=True)
+        self.robot.config.num_read_retries = 2
         self.robot.bus.motors = {
             name: SimpleNamespace(id=i, model="sts3215") for i, name in enumerate(JOINTS, 1)
         }
@@ -112,6 +114,70 @@ class HardwareTests(unittest.TestCase):
             )
             self.robot.send_action.assert_not_called()
 
+    def test_measurements_capture_lifecycle_and_lag_without_extra_bus_calls(self) -> None:
+        local = self._robot_profile()
+        options = {**self.options, "max_relative_target": None}
+        local.write_text(yaml.safe_dump({"arm": options}))
+        output = local.with_suffix(".jsonl")
+        provider, = load_profile("so101/robot", measurements=output)
+        self.assertFalse(output.exists())
+        with patch("so101_sdk.measurements.monotonic", side_effect=lambda: self.now), provider.open() as session:
+            self.position["shoulder_pan.pos"] = 3
+            motion = session.start("neutral", {})
+            self.robot.get_observation.reset_mock()
+            self.robot.send_action.side_effect = lambda goal: goal
+            for _ in range(40):
+                self.assertEqual(self._poll(motion)["status"], "running")
+            self.robot.send_action.side_effect = self.apply_action
+            self.assertEqual(self._poll(motion)["status"], "completed")
+            self.assertEqual(self.robot.send_action.call_count, 41)
+            self.assertEqual(self.robot.get_observation.call_count, 43)
+            session.start("spin", {}).cancel()
+        events = [json.loads(line) for line in output.read_text().splitlines()]
+        ends = [e for e in events if e["event"] == "end"]
+        self.assertEqual([e["name"] for e in ends], [
+            "startup_neutral", "neutral", "spin", "shutdown_droop_1", "shutdown_droop_2", "shutdown_park",
+        ])
+        self.assertEqual(ends[2]["status"], "cancelled")
+        summary = ends[1]
+        self.assertEqual(summary["commands"], 41)
+        self.assertEqual(summary["reads"], 43)
+        self.assertAlmostEqual(summary["command_hz"], 50)
+        self.assertAlmostEqual(summary["max_command_gap_ms"], 20)
+        self.assertAlmostEqual(summary["actual_s"], 0.82)
+        self.assertEqual(summary["planned_s"], 0.8)
+        self.assertEqual(summary["peak_error_deg"]["shoulder_pan"], 3)
+        frame = [e for e in events if e["event"] == "keyframe"][1]
+        self.assertAlmostEqual(frame["wait_s"], 0.02)
+        self.assertEqual(frame["measured_deg"], frame["target_deg"])
+        self.robot.bus.disable_torque.assert_called_once()
+
+    def test_trace_failure_does_not_interrupt_parking(self) -> None:
+        with TemporaryDirectory() as folder, self.assertLogs("so101_sdk.measurements", level="ERROR"):
+            with open_hardware(**self.options, measurements=Path(folder) / "arm.jsonl") as arm:
+                arm.backend.measurements.stream.close()
+                arm.start("nod").cancel()
+        self.robot.bus.disable_torque.assert_called_once()
+
+    def test_incomplete_driver_report_only_disables_measurements(self) -> None:
+        def apply_without_report(action: dict) -> dict:
+            self.apply_action(action)
+            return {}
+
+        self.robot.send_action.side_effect = apply_without_report
+        with TemporaryDirectory() as folder, self.assertLogs("so101_sdk.measurements", level="ERROR"):
+            with open_hardware(**self.options, measurements=Path(folder) / "arm.jsonl") as arm:
+                arm.start("nod").cancel()
+                self.assertFalse(arm.backend.measurements.enabled)
+        self.robot.bus.disable_torque.assert_called_once()
+
+    def test_invalid_trace_destination_never_opens_driver(self) -> None:
+        with TemporaryDirectory() as folder, self.assertRaises(OSError), open_hardware(
+            **self.options, measurements=Path(folder) / "missing" / "arm.jsonl",
+        ):
+            self.fail()
+        self.driver.SO101Follower.assert_not_called()
+
     def test_local_profile_defaults_to_uncapped_simulator_timing(self) -> None:
         local = self._robot_profile()
         options = self.options.copy()
@@ -121,26 +187,19 @@ class HardwareTests(unittest.TestCase):
         with provider.open() as session:
             self.assertIsNone(self.driver.SO101FollowerConfig.call_args.kwargs["max_relative_target"])
             self.assertIsNone(session.arm.backend.max_relative_target)
-            session.arm.clock = lambda: self.now
             for name in ("nod", "shy", "curious", "excited", "spin", "stand", "droop", "neutral"):
                 with self.subTest(name=name):
                     motion = session.start(name, {})
                     # Deliberately poll off the keyframe boundaries.
-                    for _ in range(250):
-                        self.advance(0.037)
-                        if motion.poll()["status"] == "completed":
-                            break
-                    self.assertEqual(motion.status, "completed")
+                    self.finish(motion, interval=0.037)
                     self.assertAlmostEqual(motion.elapsed, motion.duration, delta=0.037)
                     self.assertAlmostEqual(session.arm.backend.read().distance(motion.path[-1][1]), 0)
 
     def test_uncapped_spin_tracks_sim_samples_and_resumes_without_jumping(self) -> None:
         with open_hardware(**{**self.options, "max_relative_target": None}) as arm:
-            arm.clock = lambda: self.now
             motion = arm.start("spin")
             for _ in range(15):
-                self.advance(0.02)
-                motion.poll()
+                self._poll(motion)
                 expected, _ = motion.sample(self.now)
                 self.assertAlmostEqual(arm.backend.read().distance(expected), 0)
             self.assertAlmostEqual(arm.backend.read().wrist_roll, 45)
@@ -152,19 +211,15 @@ class HardwareTests(unittest.TestCase):
 
     def test_uncapped_playback_does_not_rush_next_segment_after_lag(self) -> None:
         with open_hardware(**{**self.options, "max_relative_target": None}) as arm:
-            arm.clock = lambda: self.now
             motion = arm.start("spin")
             self.robot.send_action.side_effect = lambda action: action
             for _ in range(36):
-                self.advance(0.02)
-                motion.poll()
+                self._poll(motion)
             self.assertEqual(motion.index, 0)
             self.robot.send_action.side_effect = self.apply_action
-            self.advance(0.02)
-            motion.poll()
+            self._poll(motion)
             self.assertEqual(motion.index, 1)
-            self.advance(0.02)
-            motion.poll()
+            self._poll(motion)
             expected, _ = motion.sample(motion.since + motion.path[0][0] + 0.02)
             self.assertAlmostEqual(arm.backend.read().distance(expected), 0)
             motion.cancel()
@@ -237,17 +292,19 @@ class HardwareTests(unittest.TestCase):
             self.assertFalse(session.adopt_rest())
         self.assertEqual(self.robot.disconnect.call_count, 2)
 
-    def finish(self, motion: Playback) -> None:
+    def _poll(self, motion: Playback, interval: float = 0.02) -> dict:
+        self.advance(interval)
+        return motion.poll()
+
+    def finish(self, motion: Playback, interval: float = 0.02) -> None:
         for _ in range(4000):
-            self.advance(0.02)
-            if motion.poll()["status"] == "completed":
+            if self._poll(motion, interval)["status"] == "completed":
                 return
         self.fail(f"{motion.name} never completed")
 
     def test_feedback_visits_every_simulated_keyframe_under_one_degree_cap(self) -> None:
         args = {"x": 0.75, "y": 0.4, "aspect": 1.5}
         with open_hardware(**{**self.options, "max_relative_target": 1}) as arm:
-            arm.clock = lambda: self.now
             for name in ("nod", "shy", "curious", "excited", "spin", "stand", "droop", "neutral", "greet_image"):
                 with self.subTest(name=name):
                     arguments = args if name == "greet_image" else {}
@@ -257,8 +314,7 @@ class HardwareTests(unittest.TestCase):
                     before = start
                     reached = []
                     for _ in range(4000):
-                        self.advance(0.02)
-                        state = motion.poll()
+                        state = self._poll(motion)
                         actual = arm.backend.read()
                         self.assertLessEqual(actual.distance(before), 1.000001)
                         before = actual
@@ -274,21 +330,26 @@ class HardwareTests(unittest.TestCase):
                     if name == "spin":
                         self.assertGreater(state["result"]["duration_s"], 21.6)
 
-    def test_slow_joint_extends_the_segment_only_while_progressing(self) -> None:
+    def _limit_elbow(self, step: float) -> list[float]:
+        errors = []
+
         def slow_elbow(action: dict) -> dict:
             current = self.position["elbow_flex.pos"]
             delta = action["elbow_flex.pos"] - current
+            errors.append(abs(delta))
             self.position.update(action)
-            self.position["elbow_flex.pos"] = current + max(-0.1, min(0.1, delta))
+            self.position["elbow_flex.pos"] = current + max(-step, min(step, delta))
             return action
 
+        self.robot.send_action.side_effect = slow_elbow
+        return errors
+
+    def test_slow_joint_extends_the_segment_only_while_progressing(self) -> None:
         with open_hardware(**self.options) as arm:
-            arm.clock = lambda: self.now
-            self.robot.send_action.side_effect = slow_elbow
+            self._limit_elbow(0.1)
             motion = arm.start("stand")
             for _ in range(150):
-                self.advance(0.02)
-                self.assertEqual(motion.poll()["status"], "running")
+                self.assertEqual(self._poll(motion)["status"], "running")
                 self.assertEqual(motion.index, 0)
             self.finish(motion)
             self.assertLessEqual(arm.backend.read().distance(STAND), 1)
@@ -297,7 +358,6 @@ class HardwareTests(unittest.TestCase):
 
     def test_large_poll_gap_does_not_skip_reversal_or_advance_on_ack(self) -> None:
         with open_hardware(**self.options) as arm:
-            arm.clock = lambda: self.now
             motion = arm.start("nod")
             self.robot.send_action.side_effect = lambda action: action
             self.advance(1)
@@ -310,11 +370,9 @@ class HardwareTests(unittest.TestCase):
 
     def test_sway_loops_until_cancelled(self) -> None:
         with open_hardware(**self.options) as arm:
-            arm.clock = lambda: self.now
             motion = arm.start("sway")
             for _ in range(250):
-                self.advance(0.02)
-                self.assertEqual(motion.poll()["status"], "running")
+                self.assertEqual(self._poll(motion)["status"], "running")
             motion.cancel()
             self.assertEqual(motion.poll()["status"], "cancelled")
             self.robot.bus.disable_torque.assert_not_called()
@@ -323,7 +381,6 @@ class HardwareTests(unittest.TestCase):
         """Verify cancellation uses fresh feedback and stale handles stay inert."""
         with open_hardware(**self.options) as arm:
             self.now = 0.0
-            arm.clock = lambda: self.now
             self.position["shoulder_pan.pos"] = 16
             motion = arm.start("stand")
             self.assertAlmostEqual(motion.start.shoulder_pan, 16)
@@ -347,7 +404,6 @@ class HardwareTests(unittest.TestCase):
         self.robot.send_action.side_effect = lambda action: dict(self.position)
         with open_hardware(**self.options) as arm:
             self.now = 0.0
-            arm.clock = lambda: self.now
             motion = arm.start("stand")
             self.now = 0.9
             self.assertEqual(motion.poll()["status"], "running")
@@ -356,12 +412,159 @@ class HardwareTests(unittest.TestCase):
             self.finish(motion)
             self.assertEqual(arm.backend.read(), STAND)
 
+    def _offset_elbow(self, offset: float, *targets: float) -> None:
+        def lagging(action: dict) -> dict:
+            self.position.update(action)
+            if action["elbow_flex.pos"] in targets:
+                self.position["elbow_flex.pos"] += offset
+            return action
+
+        self.robot.send_action.side_effect = lagging
+
+    def _nod_with_offset(self, arm: Arm, offset: float) -> Playback:
+        motion = arm.start("nod")
+        self._offset_elbow(offset, motion.path[0][1].elbow_flex)
+        return motion
+
+    def test_nod_accepts_stable_measured_offset_only_after_multiple_polls(self) -> None:
+        with open_hardware(**self.options) as arm:
+            motion = self._nod_with_offset(arm, 1.120879)
+            self.advance(0.101)
+            for _ in range(4):
+                motion.poll()
+                self.assertEqual(motion.index, 0)
+                self.advance(0.021)
+            motion.poll()
+            self.assertEqual(motion.index, 1)
+            self.finish(motion)
+            self.assertEqual(motion.status, "completed")
+            self.assertFalse(arm.faulted)
+        self.robot.bus.disable_torque.assert_called_once()
+
+    def test_curious_holds_an_offset_elbow_through_wrist_turn_and_repeated_lean(self) -> None:
+        with open_hardware(**{**self.options, "max_relative_target": None}) as arm:
+            motion = arm.start("curious")
+            self._offset_elbow(1.263736, 19, -9)
+            reached = []
+            for _ in range(160):
+                status = self._poll(motion)["status"]
+                if motion.index > len(reached):
+                    reached.append((self.now, arm.backend.read()))
+                if status == "completed":
+                    break
+            self.assertEqual(len(reached), 5)
+            self.assertEqual(reached[0][1].elbow_flex, reached[1][1].elbow_flex)
+            self.assertNotEqual(reached[0][1].wrist_roll, reached[1][1].wrist_roll)
+            self.assertAlmostEqual(reached[2][1].elbow_flex, -7.736264)
+            self.assertEqual(reached[2][1], reached[3][1])
+            self.assertAlmostEqual(reached[3][0] - reached[2][0], 0.34)
+            self.assertFalse(arm.faulted)
+            self.robot.send_action.side_effect = self.apply_action
+            self.finish(arm.start("neutral"))
+        self.robot.bus.disable_torque.assert_called_once()
+
+    def test_neutral_does_not_require_more_travel_when_already_within_stable_tolerance(self) -> None:
+        with open_hardware(**self.options) as arm:
+            self.position["elbow_flex.pos"] += 1.36
+            self.robot.send_action.side_effect = lambda action: action
+            motion = arm.start("neutral")
+            self.finish(motion)
+            self.assertTrue(arm.latest_state()[1]["is_neutral"])
+            self.assertGreaterEqual(motion.elapsed, motion.duration + 0.08)
+            self.robot.send_action.side_effect = self.apply_action
+
+    def test_stable_miss_during_hold_does_not_lock_the_session(self) -> None:
+        with open_hardware(**self.options) as arm:
+            motion = arm.start("curious")
+            for _ in range(200):
+                self._poll(motion)
+                if motion.index == 3:
+                    break
+            self.assertEqual(motion.index, 3)
+            self.position["elbow_flex.pos"] += 1.7
+            self.robot.send_action.side_effect = lambda action: action
+            with self.assertRaisesRegex(KeyframeMiss, "curious at keyframe 4"):
+                self.finish(motion)
+            self.assertFalse(arm.faulted)
+            self.robot.send_action.side_effect = self.apply_action
+            self.finish(arm.start("neutral"))
+        self.robot.bus.disable_torque.assert_called_once()
+
+    def test_settled_miss_fails_only_that_gesture_and_keeps_parking_available(self) -> None:
+        with open_hardware(**self.options) as arm:
+            motion = self._nod_with_offset(arm, 1.7)
+            with self.assertRaisesRegex(KeyframeMiss, "nod at keyframe 1, elbow_flex error 1.70"):
+                self.finish(motion)
+            self.assertEqual(motion.status, "failed")
+            self.assertIsNone(arm.active)
+            self.assertFalse(arm.faulted)
+            self.robot.send_action.assert_called_with(self.position)
+            self.robot.bus.disable_torque.assert_not_called()
+            self.robot.send_action.side_effect = self.apply_action
+            self.finish(arm.start("neutral"))
+        self.robot.bus.disable_torque.assert_called_once()
+
+    def test_unconfirmed_hold_after_small_miss_blocks_motion_and_parking(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "faulted"), open_hardware(**self.options) as arm:
+            motion = self._nod_with_offset(arm, 1.7)
+            self.state["Goal_Position"]["elbow_flex"] += 4
+            with self.assertRaisesRegex(RuntimeError, "hold could not be confirmed"):
+                self.finish(motion)
+            self.assertTrue(arm.faulted)
+            with self.assertRaisesRegex(RuntimeError, "faulted"):
+                arm.start("neutral")
+        self.robot.bus.disable_torque.assert_not_called()
+
+    def test_stationary_elbow_without_progress_is_still_a_stall(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "faulted"), open_hardware(**self.options) as arm:
+            motion = self._nod_with_offset(arm, 2.0)
+            self.advance(0.11)
+            with self.assertRaisesRegex(TimeoutError, "stalled"):
+                self.finish(motion)
+            self.assertTrue(arm.faulted)
+        self.robot.bus.disable_torque.assert_not_called()
+
+    def test_wobbling_near_target_does_not_advance_or_recover(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "faulted"), open_hardware(**self.options) as arm:
+            motion = self._nod_with_offset(arm, 1.2)
+            self.advance(0.11)
+
+            def wobble(action: dict) -> dict:
+                self.position.update(action)
+                self.position["elbow_flex.pos"] += 1.2 if self.robot.send_action.call_count % 2 else 1.48
+                return action
+
+            self.robot.send_action.side_effect = wobble
+            with self.assertRaisesRegex(TimeoutError, "stalled"):
+                self.finish(motion)
+            self.assertEqual(motion.index, 0)
+            self.assertTrue(arm.faulted)
+        self.robot.bus.disable_torque.assert_not_called()
+
+    def test_motor_fault_prevents_accepting_a_stable_offset(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "faulted"), open_hardware(**self.options) as arm:
+            motion = self._nod_with_offset(arm, 1.12)
+            self.state["Status"]["elbow_flex"] = 1
+            with self.assertRaisesRegex(RuntimeError, "hold could not be confirmed"):
+                self.finish(motion)
+            self.assertTrue(arm.faulted)
+            self.assertEqual(motion.index, 0)
+        self.robot.bus.disable_torque.assert_not_called()
+
+    def test_driver_timeout_is_never_a_recoverable_keyframe_miss(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "faulted"), open_hardware(**self.options) as arm:
+            motion = self._nod_with_offset(arm, 1.7)
+            self.robot.get_observation.side_effect = [TimeoutError("bus timeout"), self.position.copy()]
+            with self.assertRaisesRegex(TimeoutError, "bus timeout"):
+                motion.poll()
+            self.assertTrue(arm.faulted)
+        self.robot.bus.disable_torque.assert_not_called()
+
     def test_stalled_follower_times_out_and_blocks_further_motion(self) -> None:
         """Require a new hardware session after the settling deadline."""
         self.robot.send_action.side_effect = lambda action: action
         with self.assertRaisesRegex(RuntimeError, "faulted"), open_hardware(**self.options) as arm:
             self.now = 0.0
-            arm.clock = lambda: self.now
             motion = arm.start("stand")
             self.now = 0.9
             self.assertEqual(motion.poll()["status"], "running")
@@ -370,7 +573,10 @@ class HardwareTests(unittest.TestCase):
                 motion.poll()
             self.robot.send_action.assert_called_with(self.position)
             with self.assertRaisesRegex(RuntimeError, "faulted"):
-                arm.start("stand")
+                motion = arm.start("stand")
+        self.assertEqual(motion.status, "failed")
+        self.assertIsNone(arm.active)
+        self.assertTrue(arm.faulted)
         self.robot.disconnect.assert_called_once()
 
     def test_park_measurement_only_reads_registers(self) -> None:
@@ -402,7 +608,6 @@ class HardwareTests(unittest.TestCase):
             self.assertEqual(targets[0], 24)
             self.assertEqual(targets[-1], NEUTRAL.elbow_flex)
             self.assertTrue(all(0 <= a - b <= 0.361 for a, b in zip(targets, targets[1:])))
-            arm.clock = lambda: self.now
             for _ in range(2):
                 nod = arm.start("nod")
                 self.finish(nod)
@@ -414,23 +619,126 @@ class HardwareTests(unittest.TestCase):
 
     def test_slow_elbow_paces_the_whole_transition(self) -> None:
         self.position.update({"elbow_flex.pos": 86, "shoulder_lift.pos": -75})
-        errors = []
-
-        def slow_elbow(action):
-            current = self.position["elbow_flex.pos"]
-            delta = action["elbow_flex.pos"] - current
-            errors.append(abs(delta))
-            self.position.update(action)
-            self.position["elbow_flex.pos"] = current + max(-0.28, min(0.28, delta))
-            return action
-
-        self.robot.send_action.side_effect = slow_elbow
+        errors = self._limit_elbow(0.28)
         with open_hardware(**self.options) as arm:
             self.assertTrue(arm.latest_state()[1]["is_neutral"])
         self.assertGreater(max(errors), 1.5)
         self.assertLess(max(errors), 1.87)
         self.assertAlmostEqual(self.position["elbow_flex.pos"], -800 * 360 / 4095)
         self.robot.bus.disable_torque.assert_called_once()
+
+    def test_elbow_lag_crossing_old_threshold_keeps_all_axes_moving(self) -> None:
+        self.position.update({"elbow_flex.pos": 64, "shoulder_lift.pos": -63})
+        commands = []
+
+        def lagging(action: dict) -> dict:
+            elbow = action["elbow_flex.pos"]
+            commands.append((elbow, action["shoulder_lift.pos"]))
+            self.position.update(action)
+            if 14 < elbow < 54:
+                # Samples from the middle of the measured lift to Neutral.
+                self.position["elbow_flex.pos"] += (1.68, 1.24, 1.44, 1.50, 1.15, 1.41, 1.56)[len(commands) % 7]
+            return action
+
+        self.robot.send_action.side_effect = lagging
+        with open_hardware(**self.options):
+            self.robot.send_action.side_effect = self.apply_action
+            middle = [(elbow, lift) for elbow, lift in commands if 15 < elbow < 53]
+            self.assertGreater(len(middle), 100)
+            for elbow, lift in middle:
+                self.assertAlmostEqual(64 - elbow, 2 * (lift + 63))
+            steps = [a[0] - b[0] for a, b in zip(middle, middle[1:])]
+            self.assertGreater(min(steps), 0)
+            self.assertLessEqual(max(steps), 0.361)
+            self.assertLess(max(abs(b - a) for a, b in zip(steps, steps[1:])), 0.05)
+
+    def test_slow_approach_leaves_full_settling_window(self) -> None:
+        self.position["elbow_flex.pos"] = 40
+        arrived = None
+
+        def delayed(action: dict) -> dict:
+            nonlocal arrived
+            self.position.update(action)
+            if action["elbow_flex.pos"] == NEUTRAL.elbow_flex and arrived is None:
+                arrived = self.now
+            if arrived is None or self.now - arrived < 1.5:
+                self.position["elbow_flex.pos"] += 1.36
+            return action
+
+        self.robot.send_action.side_effect = delayed
+        with open_hardware(**self.options) as arm:
+            self.robot.send_action.side_effect = self.apply_action
+            self.assertTrue(arm.latest_state()[1]["is_neutral"])
+            self.assertGreater(self.now - 0.4, 3.0 + 2.0)  # Exclude the stationary startup check.
+            self.assertGreaterEqual(self.now - arrived, 1.5)
+
+    def test_persistent_endpoint_error_times_out_without_releasing(self) -> None:
+        self.position["elbow_flex.pos"] += 1.36
+        self.robot.send_action.side_effect = lambda action: action
+        with self.assertRaisesRegex(TimeoutError, "did not settle.*elbow_flex"), open_hardware(**self.options):
+            self.fail()
+        self.assertAlmostEqual(self.now, 0.4 + 1.36 / 12 + 2, delta=0.05)
+        self.robot.bus.disable_torque.assert_not_called()
+
+    def test_progressing_startup_reaches_final_command_then_accepts_stable_elbow(self) -> None:
+        self.position["elbow_flex.pos"] = 94
+        final_commands = []
+
+        def loaded(action: dict) -> dict:
+            self.position.update(action)
+            elbow = action["elbow_flex.pos"]
+            if elbow == NEUTRAL.elbow_flex:
+                final_commands.append(self.now)
+            self.position["elbow_flex.pos"] = min(94, elbow + (1.36 if final_commands else 1.45))
+            return action
+
+        self.robot.send_action.side_effect = loaded
+        with open_hardware(**self.options) as arm:
+            self.robot.send_action.side_effect = self.apply_action
+            self.assertGreater(final_commands[0] - 0.4, 90 / 12 + 2)
+            self.assertAlmostEqual(self.now - final_commands[0], 2, delta=0.03)
+            _, state = arm.latest_state()
+            self.assertTrue(state["is_neutral"])
+            self.assertIsNone(state["motion"])
+            self.assertAlmostEqual(state["joints_deg"]["elbow_flex"], 5.36)
+            self.robot.bus.disable_torque.assert_not_called()
+            self.position["elbow_flex.pos"] += 0.15
+            self.assertFalse(arm.latest_state()[1]["is_neutral"])
+        self.robot.bus.disable_torque.assert_called_once()
+
+    def test_startup_rejects_excess_or_unstable_neutral_error(self) -> None:
+        for joint, offsets in (
+            ("shoulder_lift.pos", (1.1,)),
+            ("elbow_flex.pos", (1.51,)),
+            ("elbow_flex.pos", (1.2, 1.5)),
+        ):
+            with self.subTest(joint=joint, offsets=offsets):
+                self.position.update({"elbow_flex.pos": 20, "shoulder_lift.pos": -33})
+
+                def drift(action: dict) -> dict:
+                    self.position.update(action)
+                    if action["elbow_flex.pos"] == NEUTRAL.elbow_flex:
+                        self.position[joint] += offsets[self.robot.send_action.call_count % len(offsets)]
+                    return action
+
+                self.robot.send_action.side_effect = drift
+                with self.assertRaisesRegex(TimeoutError, "did not settle"), open_hardware(**self.options):
+                    self.fail()
+                self.robot.bus.disable_torque.assert_not_called()
+                self.state["Torque_Enable"].update(dict.fromkeys(JOINTS, 0))
+
+    def test_continuous_slow_progress_cannot_extend_startup_indefinitely(self) -> None:
+        self.position["elbow_flex.pos"] = 94
+
+        def too_slow(action: dict) -> dict:
+            self.position["elbow_flex.pos"] = min(94, action["elbow_flex.pos"] + 1.75)
+            return action
+
+        self.robot.send_action.side_effect = too_slow
+        with self.assertRaisesRegex(TimeoutError, "transition timed out"), open_hardware(**self.options):
+            self.fail()
+        self.assertAlmostEqual(self.now - 0.4, 17, delta=0.03)
+        self.robot.bus.disable_torque.assert_not_called()
 
     def test_fault_or_wrong_mode_never_energizes(self) -> None:
         for register, value in (("Status", 1), ("Operating_Mode", 1), ("Torque_Enable", 1)):
@@ -441,7 +749,27 @@ class HardwareTests(unittest.TestCase):
         self.robot.bus.sync_write.assert_not_called()
         self.robot.bus.disable_torque.assert_not_called()
 
-    def test_preload_mismatch_never_enables(self) -> None:
+    def test_preload_read_failure_warns_about_torque_and_stops(self) -> None:
+        read = self.robot.bus.sync_read.side_effect
+
+        def missed_goal(name: str, *, normalize: bool, num_retry: int) -> dict:
+            self.assertFalse(normalize)
+            self.assertEqual(num_retry, self.robot.config.num_read_retries)
+            if name == "Goal_Position":
+                raise ConnectionError("motor 5 timed out")
+            return read(name, normalize=normalize)
+
+        self.robot.bus.sync_read.side_effect = missed_goal
+        with self.assertLogs("so101_sdk.backends.parking", "ERROR") as logs:
+            with self.assertRaisesRegex(ConnectionError, "motor 5"), open_hardware(**self.options):
+                self.fail()
+        self.assertIn("torque may still be on", logs.output[-1])
+        self.robot.bus.sync_write.assert_called_once()
+        self.robot.bus.enable_torque.assert_not_called()
+        self.robot.bus.disable_torque.assert_not_called()
+        self.robot.send_action.assert_not_called()
+
+    def test_preload_mismatch_blocks_explicit_enable(self) -> None:
         self.robot.bus.sync_write.side_effect = None
         with self.assertRaisesRegex(RuntimeError, "starting targets"), open_hardware(**self.options):
             self.fail()
@@ -470,8 +798,19 @@ class HardwareTests(unittest.TestCase):
     def test_stalled_startup_does_not_yield_or_cut_power(self) -> None:
         self.position["elbow_flex.pos"] += 3
         self.robot.send_action.side_effect = lambda action: action
-        with self.assertRaisesRegex(TimeoutError, "elbow_flex"), open_hardware(**self.options):
-            self.fail()
+        with TemporaryDirectory() as folder:
+            output = Path(folder) / "arm.jsonl"
+            with (
+                self.assertRaisesRegex(TimeoutError, "transition timed out.*elbow_flex"),
+                open_hardware(**self.options, measurements=output),
+            ):
+                self.fail()
+            end = json.loads(output.read_text().splitlines()[-1])
+            self.assertEqual((end["name"], end["status"]), ("startup_neutral", "failed"))
+            self.assertIn("elbow_flex", end["error"])
+        for call in self.robot.send_action.call_args_list:
+            self.assertLessEqual(abs(call.args[0]["elbow_flex.pos"] - self.position["elbow_flex.pos"]), 2.0)
+        self.assertAlmostEqual(self.now, 0.4 + 3 / 12 + 2, delta=0.03)
         self.robot.bus.disable_torque.assert_not_called()
         self.robot.disconnect.assert_called_once()
 
@@ -607,5 +946,8 @@ class HardwareTests(unittest.TestCase):
         """Release the driver even after a failed hold."""
         self.robot.send_action.side_effect = OSError("link down")
         with self.assertRaises(OSError), open_hardware(**self.options) as arm:
-            arm.start("stand")
+            motion = arm.start("stand")
+        self.assertEqual(motion.status, "failed")
+        self.assertIsNone(arm.active)
+        self.assertTrue(arm.faulted)
         self.robot.disconnect.assert_called_once()

@@ -54,8 +54,9 @@ class FollowerTests(unittest.TestCase):
             timer.sleep.side_effect = advance
             state: dict
             park = dict(zip(JOINTS, (2000, 1250, 3000, 2150, 2000, 600), strict=True))
+            output = Path(folder) / "measurements.jsonl"
             with open_hardware(
-                port="mock-port", robot_id="mock-sdk-test", park_ticks=park,
+                port="mock-port", robot_id="mock-sdk-test", park_ticks=park, measurements=output,
             ) as arm:
                 arm.clock = lambda: now
                 self.assertTrue(arm.latest_state()[1]["is_neutral"])
@@ -76,6 +77,11 @@ class FollowerTests(unittest.TestCase):
                         self.assertLessEqual(actual.distance(target), 1)
                     self.assertTrue(arm.latest_state()[1]["is_neutral"])
                     bus.disable_torque.assert_not_called()
+            events = [json.loads(line) for line in output.read_text().splitlines()]
+            self.assertEqual([e["name"] for e in events if e["event"] == "end"], [
+                "startup_neutral", "nod", "spin", "excited", "shutdown_droop_1", "shutdown_droop_2", "shutdown_park",
+            ])
+            self.assertEqual(sum(e["event"] == "write" for e in events), bus.sync_write.call_count - 1)
             for key in JOINTS:
                 self.assertLessEqual(abs(state["Present_Position"][key] - park[key]), 1)
             bus.disable_torque.assert_called_once()

@@ -4,7 +4,8 @@ from collections.abc import Mapping
 from math import isfinite
 from typing import Protocol
 
-from ..motions import JOINTS, Pose
+from ..measurements import Measurements
+from ..motions import JOINTS, NEUTRAL, Pose
 
 
 class Follower(Protocol):
@@ -42,6 +43,16 @@ class Backend:
         self.limits = {**limits, "gripper": (GRIPPER_CLOSED, GRIPPER_OPEN)}
         self.follower = follower
         self.max_relative_target = max_relative_target
+        self.measurements: Measurements | None = None
+
+    def is_neutral(self, pose: Pose) -> bool:
+        """The loaded elbow can hold slightly short of the commanded Neutral angle."""
+        if self.simulated:
+            return pose.distance(NEUTRAL) <= 1e-8
+        return all(
+            abs(getattr(pose, key) - getattr(NEUTRAL, key)) <= (1.5 if key == "elbow_flex" else 1.0)
+            for key in JOINTS
+        )
 
     def _check(self, pose: Pose) -> None:
         for name, (low, high) in self.limits.items():
@@ -56,9 +67,7 @@ class Backend:
         action["gripper.pos"] = (pose.gripper - GRIPPER_CLOSED) * 100 / (GRIPPER_OPEN - GRIPPER_CLOSED)
         return action
 
-    def read(self) -> Pose:
-        """Read measured positions independently of the last command."""
-        obs = self.follower.get_observation()
+    def _pose(self, obs: dict) -> Pose:
         values = {name: obs[f"{name}.pos"] for name in JOINTS}
         if any(type(v) not in (float, int) or not isfinite(v) for v in values.values()):
             raise ValueError("Invalid SO-101 feedback")
@@ -67,10 +76,41 @@ class Backend:
         self._check(pose)
         return pose
 
+    def read(self) -> Pose:
+        """Read measured positions independently of the last command."""
+        trace = self.measurements
+        if trace is None or not trace.active:
+            return self._pose(self.follower.get_observation())
+        started = trace.clock()
+        obs = self.follower.get_observation()
+        finished = trace.clock()
+        pose = self._pose(obs)
+        trace.feedback(started, finished, pose)
+        return pose
+
     def move(self, pose: Pose) -> None:
         """Issue a target without assuming it was reached."""
-        self.follower.send_action(self.action(pose))
+        action = self.action(pose)
+        trace = self.measurements
+        if trace is None or not trace.active:
+            self.follower.send_action(action)
+            return
+        started = trace.clock()
+        sent = self.follower.send_action(action)
+        finished = trace.clock()
+        try:
+            reported = self._pose(sent)
+        except (KeyError, TypeError, ValueError, OverflowError):
+            trace.disable("Could not decode the command returned by the follower")
+            return
+        trace.command(started, finished, reported)
+
+    def check_gesture_health(self, *, holding: bool = False) -> None:
+        """Hardware backends must verify feedback before accepting a near miss."""
+        if not self.simulated:
+            raise RuntimeError("Cannot verify motor status")
 
     def hold(self) -> None:
         """Request that the follower maintain the current measured position."""
+        self.check_gesture_health()
         self.move(self.read())

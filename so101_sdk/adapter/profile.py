@@ -25,8 +25,10 @@ def _read(path: Path) -> dict:
     return data
 
 
-def _arm(options: dict, port: int | None, path: Path) -> ArmProvider:
+def _arm(options: dict, port: int | None, path: Path, measurements: Path | None) -> ArmProvider:
     if options == {"type": "simulated"}:
+        if measurements is not None:
+            raise ValueError("Measurements require a physical follower")
         return ArmProvider(Arm(), port)
     if options.get("type") != "lerobot":
         raise ValueError("Expected type: simulated alone or a configured lerobot arm")
@@ -44,7 +46,7 @@ def _arm(options: dict, port: int | None, path: Path) -> ArmProvider:
         validate_hardware(**settings)
     except ValueError as exc:
         raise ValueError(f"{path}: {exc}") from exc
-    return ArmProvider(partial(open_hardware, **settings))
+    return ArmProvider(partial(open_hardware, measurements=measurements, **settings))
 
 
 def _rate(options: dict) -> int:
@@ -54,7 +56,7 @@ def _rate(options: dict) -> int:
     return rate
 
 
-def load_profile(profile: str, *, viewer_port: int | None = None) -> list:
+def load_profile(profile: str, *, viewer_port: int | None = None, measurements: Path | None = None) -> list:
     """Build providers without importing LeRobot or opening the viewer."""
     if not re.fullmatch(r"so101/[a-zA-Z0-9_-]+", profile):
         raise ValueError("Expected so101/<profile>")
@@ -62,7 +64,7 @@ def load_profile(profile: str, *, viewer_port: int | None = None) -> list:
     config = _read(path)
     if config.keys() not in ({"arm"}, {"arm", "camera", "microphone", "speaker"}):
         raise ValueError("Expected arm alone or arm, camera, microphone and speaker settings")
-    arm = _arm(config["arm"], viewer_port, path)
+    arm = _arm(config["arm"], viewer_port, path, measurements)
     if "camera" not in config:
         return [arm]
     camera = config["camera"]
