@@ -55,14 +55,15 @@ class FollowerTests(unittest.TestCase):
             state: dict
             park = dict(zip(JOINTS, (2000, 1250, 3000, 2150, 2000, 600), strict=True))
             with open_hardware(
-                port="mock-port", robot_id="mock-sdk-test", max_relative_target=1, park_ticks=park,
+                port="mock-port", robot_id="mock-sdk-test", park_ticks=park,
             ) as arm:
                 arm.clock = lambda: now
                 self.assertTrue(arm.latest_state()[1]["is_neutral"])
-                for name in ("nod", "spin"):
+                self.assertIsNone(arm.backend.follower.config.max_relative_target)
+                for name in ("nod", "spin", "excited"):
                     motion = arm.start(name)
                     visited = []
-                    for _ in range(2000):
+                    for _ in range(400):
                         advance(0.02)
                         status = motion.poll()["status"]
                         if motion.index > len(visited):
@@ -70,6 +71,7 @@ class FollowerTests(unittest.TestCase):
                         if status == "completed":
                             break
                     self.assertEqual(status, "completed")
+                    self.assertAlmostEqual(motion.elapsed, motion.duration, delta=0.020001)
                     for actual, (_, target) in zip(visited, motion.path, strict=True):
                         self.assertLessEqual(actual.distance(target), 1)
                     self.assertTrue(arm.latest_state()[1]["is_neutral"])

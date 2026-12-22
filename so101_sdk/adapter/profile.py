@@ -38,8 +38,8 @@ def _arm(options: dict, port: int | None, path: Path) -> ArmProvider:
         settings = local["arm"]
     else:
         settings = {key: value for key, value in options.items() if key != "type"}
-    if settings.keys() != {"port", "robot_id", "max_relative_target", "park_ticks"}:
-        raise ValueError(f"Expected port, robot_id, max_relative_target and park_ticks in {path}")
+    if settings.keys() - {"max_relative_target"} != {"port", "robot_id", "park_ticks"}:
+        raise ValueError(f"Expected port, robot_id, park_ticks and optional max_relative_target in {path}")
     try:
         validate_hardware(**settings)
     except ValueError as exc:

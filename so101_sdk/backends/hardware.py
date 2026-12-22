@@ -25,12 +25,12 @@ def validate_hardware(
     *,
     port: str,
     robot_id: str,
-    max_relative_target: float,
     park_ticks: dict[str, int],
+    max_relative_target: float | None = None,
 ) -> None:
     """Validate the explicit hardware selection without requiring a driver."""
     _validate_device(port, robot_id)
-    if (
+    if max_relative_target is not None and (
         type(max_relative_target) not in (int, float)
         or not isfinite(max_relative_target)
         or max_relative_target <= 0
@@ -98,12 +98,13 @@ def open_hardware(
     *,
     port: str,
     robot_id: str,
-    max_relative_target: float,
     park_ticks: dict[str, int],
+    max_relative_target: float | None = None,
 ) -> Iterator[Arm]:
     """Open one known follower. Never discover a port or run interactive calibration."""
     validate_hardware(port=port, robot_id=robot_id, max_relative_target=max_relative_target, park_ticks=park_ticks)
 
-    with _connected(port, robot_id, float(max_relative_target)) as (robot, backend):
+    limit = None if max_relative_target is None else float(max_relative_target)
+    with _connected(port, robot_id, limit) as (robot, backend):
         with powered_session(robot, backend, park_ticks) as arm:
             yield arm

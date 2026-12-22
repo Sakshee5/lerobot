@@ -112,6 +112,63 @@ class HardwareTests(unittest.TestCase):
             )
             self.robot.send_action.assert_not_called()
 
+    def test_local_profile_defaults_to_uncapped_simulator_timing(self) -> None:
+        local = self._robot_profile()
+        options = self.options.copy()
+        del options["max_relative_target"]
+        local.write_text(yaml.safe_dump({"arm": options}))
+        provider, = load_profile("so101/robot")
+        with provider.open() as session:
+            self.assertIsNone(self.driver.SO101FollowerConfig.call_args.kwargs["max_relative_target"])
+            self.assertIsNone(session.arm.backend.max_relative_target)
+            session.arm.clock = lambda: self.now
+            for name in ("nod", "shy", "curious", "excited", "spin", "stand", "droop", "neutral"):
+                with self.subTest(name=name):
+                    motion = session.start(name, {})
+                    # Deliberately poll off the keyframe boundaries.
+                    for _ in range(250):
+                        self.advance(0.037)
+                        if motion.poll()["status"] == "completed":
+                            break
+                    self.assertEqual(motion.status, "completed")
+                    self.assertAlmostEqual(motion.elapsed, motion.duration, delta=0.037)
+                    self.assertAlmostEqual(session.arm.backend.read().distance(motion.path[-1][1]), 0)
+
+    def test_uncapped_spin_tracks_sim_samples_and_resumes_without_jumping(self) -> None:
+        with open_hardware(**{**self.options, "max_relative_target": None}) as arm:
+            arm.clock = lambda: self.now
+            motion = arm.start("spin")
+            for _ in range(15):
+                self.advance(0.02)
+                motion.poll()
+                expected, _ = motion.sample(self.now)
+                self.assertAlmostEqual(arm.backend.read().distance(expected), 0)
+            self.assertAlmostEqual(arm.backend.read().wrist_roll, 45)
+            self.advance(0.8)
+            motion.poll()
+            expected, _ = motion.sample(motion.since + 0.4)
+            self.assertAlmostEqual(arm.backend.read().distance(expected), 0)
+            motion.cancel()
+
+    def test_uncapped_playback_does_not_rush_next_segment_after_lag(self) -> None:
+        with open_hardware(**{**self.options, "max_relative_target": None}) as arm:
+            arm.clock = lambda: self.now
+            motion = arm.start("spin")
+            self.robot.send_action.side_effect = lambda action: action
+            for _ in range(36):
+                self.advance(0.02)
+                motion.poll()
+            self.assertEqual(motion.index, 0)
+            self.robot.send_action.side_effect = self.apply_action
+            self.advance(0.02)
+            motion.poll()
+            self.assertEqual(motion.index, 1)
+            self.advance(0.02)
+            motion.poll()
+            expected, _ = motion.sample(motion.since + motion.path[0][0] + 0.02)
+            self.assertAlmostEqual(arm.backend.read().distance(expected), 0)
+            motion.cancel()
+
     def test_robot_profile_requires_valid_local_settings(self) -> None:
         """Missing or invalid settings must never select simulation or open a driver."""
         local = self._robot_profile()

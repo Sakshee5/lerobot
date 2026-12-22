@@ -94,6 +94,7 @@ class TrackedPlayback(Playback):
     def __init__(self, arm: "Arm", name: str, args: dict, start: Pose, now: float):
         super().__init__(arm, name, args, start, now)
         self.index = 0
+        self.last_poll = now
         self._begin_segment(now, start)
 
     def _begin_segment(self, now: float, actual: Pose) -> None:
@@ -106,24 +107,31 @@ class TrackedPlayback(Playback):
         backend = self.arm.backend
         actual = backend.read()
         seconds, endpoint = self.path[self.index]
-        elapsed = now - self.segment_start
         if now > self.deadline:
             raise TimeoutError(f"Follower stalled during {self.name} at keyframe {self.index + 1}")
+
+        # A paused controller must not jump straight to a distant target on resume.
+        previous = self.last_poll
+        self.last_poll = now
+        self.segment_start += max(0.0, now - previous - 0.1)
+        due = self.segment_start + seconds
+        at_end = now + 1e-9 >= due
         error = actual.distance(endpoint)
         if self.best_error - error >= 0.1:
             self.best_error = error
             self.deadline = max(self.deadline, now + 2.0)
 
-        target = endpoint if elapsed >= seconds else self._segment(self.index, elapsed)
+        target = endpoint if at_end else self._segment(self.index, now - self.segment_start)
         # Scale all axes together before the driver would clip them independently.
         # A model degree of gripper travel is less than one percentage point.
-        step = actual.distance(target)
         limit = backend.max_relative_target
-        if limit is not None and step > limit:
-            backend.move(actual.interpolate(target, limit / step))
-            return False
+        if limit is not None:
+            step = actual.distance(target)
+            if step > limit:
+                backend.move(actual.interpolate(target, limit / step))
+                return False
         backend.move(target)
-        if elapsed < seconds:
+        if not at_end:
             return False
         measured = backend.read()
         if measured.distance(endpoint) > 1.0:
@@ -135,5 +143,7 @@ class TrackedPlayback(Playback):
                 self.elapsed = now - self.since
                 return True
             self.index = 0
-        self._begin_segment(now, measured)
+        # Keep the simulator timeline across poll boundaries. If feedback took
+        # extra polls to settle, give the next segment its full duration.
+        self._begin_segment(due if previous + 1e-9 < due else now, measured)
         return False

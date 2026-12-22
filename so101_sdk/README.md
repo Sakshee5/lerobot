@@ -90,7 +90,6 @@ This command checks calibration, position mode, motor status, stability and disa
 arm:
   port: <serial port>
   robot_id: <LeRobot calibration ID>
-  max_relative_target: <positive per-command limit>
   park_ticks:
     shoulder_pan: <raw count>
     shoulder_lift: <raw count>
@@ -116,12 +115,12 @@ If the arm faults or cannot verify parking, the SDK reports an error and does no
 
 ### Native Python API
 
-The adapter uses `so101_sdk.backends.hardware.open_hardware(port=..., robot_id=..., max_relative_target=..., park_ticks=...)`. You can also use this context manager independently of Behavior Controller. It yields the same `Arm` API as simulation.
+The adapter uses `so101_sdk.backends.hardware.open_hardware(port=..., robot_id=..., park_ticks=...)`. You can also use this context manager independently of Behavior Controller. It yields the same `Arm` API as simulation.
 
 - Supply the port and ID of an already calibrated follower. The SDK checks for six stored calibration entries before connecting and checks the driver's calibration match after connecting.
 - The SDK checks each keyframe against the degree interval from LeRobot's saved encoder endpoints and motor resolution. The simulator's joint limits apply only to simulation. Encoder travel alone cannot establish mechanical clearance.
-- Choose a verified positive `max_relative_target`. LeRobot applies this per command in degrees or gripper percentage points. Speed, torque and collision checks need separate validation.
-- Poll regularly to send interpolated targets. State reads never advance physical motion. Each step scales the axes together to respect the per-command limit. Each keyframe waits for all six measured angles to be within one model degree before starting the next segment. A segment gets its planned duration plus two seconds, extended while feedback closes the remaining gap. Physical playback reports elapsed time, which can exceed the simulator duration. Cancellation holds the measured pose. A failed command or stall blocks further motion until a new hardware session.
+- Omitting `max_relative_target` uses LeRobot’s default (`None`). Gesture targets follow the simulator’s interpolation and timing without a per-command cap. A positive value opts into a limit in degrees or gripper percentage points per command.
+- Poll regularly to send interpolated targets. State reads never advance physical motion. A polling gap longer than 100 ms advances the trajectory by at most 100 ms to avoid a sudden jump on resume. If a limit is configured, each step scales the axes together. Each keyframe waits for all six measured angles to be within one model degree before starting the next segment. A segment gets its planned duration plus two seconds, extended while feedback closes the remaining gap. Physical playback reports elapsed time, which can exceed the simulator duration. Cancellation holds the measured pose. A failed command or stall blocks further motion until a new hardware session.
 
 Physical motion and stopping are unverified. Before playing gestures on a real arm, verify joint directions, range mapping, timing, feedback and stop behavior on the bench. A software hold requires a working connection.
 
