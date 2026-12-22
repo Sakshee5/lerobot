@@ -1,0 +1,4 @@
+# Supply the calibrated follower settings in the ignored robot.local.yaml.
+arm:
+  type: lerobot
+  settings: local

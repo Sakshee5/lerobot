@@ -7,8 +7,8 @@ from time import monotonic
 
 from .backends import Backend
 from .backends.simulation import Simulation
-from .motions import JOINTS, NEUTRAL, Pose
-from .playback import Playback
+from .motions import NEUTRAL
+from .playback import Playback, TrackedPlayback
 
 
 class Arm:
@@ -24,6 +24,11 @@ class Arm:
         self.resting = False
         self._fault = False
 
+    @property
+    def faulted(self) -> bool:
+        """A failed movement requires manual recovery before further travel."""
+        return self._fault
+
     def set_rest(self, enabled: bool) -> None:
         """Stop active playback on entry and restrict motion to rest transitions."""
         with self.lock:
@@ -31,24 +36,13 @@ class Arm:
                 self.stop()
             self.resting = enabled
 
-    def _at(self, pose: Pose, target: Pose) -> bool:
-        tolerance = 1e-8 if self.simulated else 1.0
-        return all(abs(getattr(pose, key) - getattr(target, key)) <= tolerance for key in JOINTS)
-
     def _advance(self) -> None:
         """Advance one sample under the arm lock. Only poll() drives physical motion."""
         motion = self.active
         if motion is None:
             return
-        now = self.clock()
-        target, final = motion.sample(now)
         try:
-            if not self.simulated:
-                if final and now > motion.since + motion.duration + 2.0:
-                    raise TimeoutError("Follower did not reach the final pose in time")
-                self.backend.read()  # Reject invalid feedback before sending a target.
-            self.backend.move(target)
-            if final and self._at(self.backend.read(), target):
+            if motion._advance(self.clock()):
                 motion.status = "completed"
                 self.active = None
         except Exception:
@@ -77,7 +71,8 @@ class Arm:
             if arguments is not None and not isinstance(arguments, dict):
                 raise ValueError("Unknown operation or invalid arguments")
             start = self.backend.read()
-            motion = Playback(self, name, arguments or {}, start, self.clock())
+            playback = Playback if self.simulated else TrackedPlayback
+            motion = playback(self, name, arguments or {}, start, self.clock())
             # Reject the entire path before issuing the first command.
             for _, pose in motion.path:
                 self.backend.action(pose)
@@ -92,7 +87,7 @@ class Arm:
             pose = self.backend.read()
             return self.clock(), {
                 "joints_deg": asdict(pose),
-                "is_neutral": self._at(pose, NEUTRAL),
+                "is_neutral": pose.distance(NEUTRAL) <= (1e-8 if self.simulated else 1.0),
                 "motion": self.active.name if self.active else None,
             }
 

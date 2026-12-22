@@ -2,14 +2,15 @@
 
 import json
 import unittest
-from dataclasses import asdict
 from importlib.util import find_spec
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+
+from follower_bus import registers
 
 from so101_sdk.backends.hardware import open_hardware
-from so101_sdk.motions import JOINTS, NEUTRAL
+from so101_sdk.motions import JOINTS
 
 
 @unittest.skipUnless(find_spec("lerobot"), "Requires the optional LeRobot hardware dependency")
@@ -21,19 +22,21 @@ class FollowerTests(unittest.TestCase):
         from lerobot.robots.so_follower import SO101Follower, SO101FollowerConfig
 
         def calibrated(config: SO101FollowerConfig) -> SO101Follower:
+            nonlocal state
             config.calibration_dir = Path(folder)
             robot = SO101Follower(config)
-            robot.bus.motors = make_bus.call_args.kwargs["motors"]
+            # Use the real bus for unit conversions only. Replace it before connect.
+            state = registers(bus, robot.bus)
+            robot.bus = bus
+            state["Present_Position"].update(shoulder_pan=2200, elbow_flex=3400, wrist_roll=1900)
             return robot
 
         with (
             TemporaryDirectory() as folder,
-            patch("lerobot.robots.so_follower.so_follower.SerialMotorsBus") as make_bus,
             patch("lerobot.robots.so_follower.SO101Follower", side_effect=calibrated),
+            patch("so101_sdk.backends.parking.time") as timer,
         ):
-            bus = make_bus.return_value
-            bus.is_connected = False
-            bus.is_calibrated = True
+            bus = Mock(is_connected=False, is_calibrated=True)
             bus.connect.side_effect = lambda: setattr(bus, "is_connected", True)
             bus.disconnect.side_effect = lambda disable_torque: setattr(bus, "is_connected", False)
             calibration = {
@@ -41,31 +44,37 @@ class FollowerTests(unittest.TestCase):
                 for i, name in enumerate(JOINTS, 1)
             }
             (Path(folder) / "mock-sdk-test.json").write_text(json.dumps(calibration))
-            bus.resolution.return_value = 4096
-            positions = asdict(NEUTRAL)
-            positions["gripper"] = (NEUTRAL.gripper + 10) * 100 / 110
-            bus.sync_read.side_effect = lambda *args, **kwargs: positions.copy()
-            bus.sync_write.side_effect = lambda register, action: positions.update(action)
+            now = 0.0
 
-            with open_hardware(port="mock-port", robot_id="mock-sdk-test", max_relative_target=5) as arm:
-                now = 0.0
+            def advance(seconds: float) -> None:
+                nonlocal now
+                now += seconds
+
+            timer.monotonic.side_effect = lambda: now
+            timer.sleep.side_effect = advance
+            state: dict
+            park = dict(zip(JOINTS, (2000, 1250, 3000, 2150, 2000, 600), strict=True))
+            with open_hardware(
+                port="mock-port", robot_id="mock-sdk-test", max_relative_target=1, park_ticks=park,
+            ) as arm:
                 arm.clock = lambda: now
-                motion = arm.start("nod")
-                for i in range(1, 65):
-                    now = i / 100
-                    motion.poll()
-                self.assertEqual(motion.status, "completed")
                 self.assertTrue(arm.latest_state()[1]["is_neutral"])
-                self.assertGreater(bus.sync_write.call_count, 40)
-                spin = arm.start("spin")
-                for i in range(1, 366):
-                    now = 0.64 + i / 50
-                    spin.poll()
-                    self.assertAlmostEqual(positions["shoulder_pan"], 0.6 * positions["wrist_roll"])
-                    if i % 60 == 30:
-                        direction = 1 if i % 120 == 30 else -1
-                        self.assertAlmostEqual(positions["shoulder_pan"], direction * 54)
-                        self.assertAlmostEqual(positions["wrist_roll"], direction * 90)
-                self.assertEqual(spin.status, "completed")
-                self.assertTrue(arm.latest_state()[1]["is_neutral"])
-            bus.disconnect.assert_called_once_with(True)
+                for name in ("nod", "spin"):
+                    motion = arm.start(name)
+                    visited = []
+                    for _ in range(2000):
+                        advance(0.02)
+                        status = motion.poll()["status"]
+                        if motion.index > len(visited):
+                            visited.append(arm.backend.read())
+                        if status == "completed":
+                            break
+                    self.assertEqual(status, "completed")
+                    for actual, (_, target) in zip(visited, motion.path, strict=True):
+                        self.assertLessEqual(actual.distance(target), 1)
+                    self.assertTrue(arm.latest_state()[1]["is_neutral"])
+                    bus.disable_torque.assert_not_called()
+            for key in JOINTS:
+                self.assertLessEqual(abs(state["Present_Position"][key] - park[key]), 1)
+            bus.disable_torque.assert_called_once()
+            bus.disconnect.assert_called_once_with(False)

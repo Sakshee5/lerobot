@@ -25,15 +25,25 @@ def _read(path: Path) -> dict:
     return data
 
 
-def _arm(options: dict, port: int | None) -> ArmProvider:
+def _arm(options: dict, port: int | None, path: Path) -> ArmProvider:
     if options == {"type": "simulated"}:
         return ArmProvider(Arm(), port)
     if options.get("type") != "lerobot":
         raise ValueError("Expected type: simulated alone or a configured lerobot arm")
-    if options.keys() != {"type", "port", "robot_id", "max_relative_target"}:
-        raise ValueError("A lerobot arm needs port, robot_id and max_relative_target")
-    settings = {key: value for key, value in options.items() if key != "type"}
-    validate_hardware(**settings)
+    if options == {"type": "lerobot", "settings": "local"}:
+        path = path.with_suffix(".local.yaml")
+        local = _read(path)
+        if local.keys() != {"arm"}:
+            raise ValueError(f"Expected only arm settings in {path}")
+        settings = local["arm"]
+    else:
+        settings = {key: value for key, value in options.items() if key != "type"}
+    if settings.keys() != {"port", "robot_id", "max_relative_target", "park_ticks"}:
+        raise ValueError(f"Expected port, robot_id, max_relative_target and park_ticks in {path}")
+    try:
+        validate_hardware(**settings)
+    except ValueError as exc:
+        raise ValueError(f"{path}: {exc}") from exc
     return ArmProvider(partial(open_hardware, **settings))
 
 
@@ -50,8 +60,11 @@ def load_profile(profile: str, *, viewer_port: int | None = None) -> list:
         raise ValueError("Expected so101/<profile>")
     path = PROFILES / f"{profile}.yaml"
     config = _read(path)
-    if config.keys() != {"arm", "camera", "microphone", "speaker"}:
-        raise ValueError("Expected arm, camera, microphone and speaker settings")
+    if config.keys() not in ({"arm"}, {"arm", "camera", "microphone", "speaker"}):
+        raise ValueError("Expected arm alone or arm, camera, microphone and speaker settings")
+    arm = _arm(config["arm"], viewer_port, path)
+    if "camera" not in config:
+        return [arm]
     camera = config["camera"]
     device = camera.get("device")
     if camera.get("type") != "webcam" or camera.keys() - {"type", "device"}:
@@ -63,4 +76,4 @@ def load_profile(profile: str, *, viewer_port: int | None = None) -> list:
         microphone=Microphone(sample_rate=_rate(config["microphone"])),
         speaker=Speaker(sample_rate=_rate(config["speaker"])),
     )
-    return [_arm(config["arm"], viewer_port), LaptopProvider(laptop)]
+    return [arm, LaptopProvider(laptop)]

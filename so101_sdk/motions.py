@@ -18,7 +18,14 @@ class Pose:
 
     def blend(self, other: "Pose", t: float) -> "Pose":
         """Interpolate with zero velocity at both ends."""
-        u = t * t * (3 - 2 * t)
+        return self.interpolate(other, t * t * (3 - 2 * t))
+
+    def distance(self, other: "Pose") -> float:
+        """Largest joint error in model degrees."""
+        return max(abs(getattr(self, key) - getattr(other, key)) for key in JOINTS)
+
+    def interpolate(self, other: "Pose", u: float) -> "Pose":
+        """Advance every joint by the same fraction of the remaining travel."""
         return Pose(*(getattr(self, k) + u * (getattr(other, k) - getattr(self, k)) for k in JOINTS))
 
     def offset(self, pan: float, lift: float, elbow: float, flex: float, roll: float) -> "Pose":

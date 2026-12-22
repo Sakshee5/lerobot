@@ -22,7 +22,7 @@ hardware = ["lerobot[feetech]==0.7.2; python_version >= '3.12'"]
 dev = ["behavior-adapter==0.1.0"]
 
 [tool.uv.sources]
-behavior-adapter = { path = "../../behavior_controllers/behavior_adapter", editable = true }
+behavior-adapter = { path = "../../robot-behavior-controllers/behavior_adapter", editable = true }
 lerobot = { path = "..", editable = true }
 
 [project.scripts]
@@ -33,5 +33,5 @@ packages = ["so101_sdk", "so101_sdk.adapter", "so101_sdk.backends", "so101_sdk.l
 package-dir = { so101_sdk = "." }
 
 [tool.setuptools.package-data]
-"so101_sdk.adapter" = ["profiles/so101/laptop.yaml"]
+"so101_sdk.adapter" = ["profiles/so101/laptop.yaml", "profiles/so101/robot.yaml"]
 "so101_sdk.sim" = ["index.html", "viewer.js", "package*.json"]

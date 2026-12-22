@@ -29,12 +29,19 @@ class Backend:
 
     simulated = False
 
-    def __init__(self, follower: Follower, limits: Mapping[str, tuple[float, float]]):
+    def __init__(
+        self,
+        follower: Follower,
+        limits: Mapping[str, tuple[float, float]],
+        *,
+        max_relative_target: float | None = None,
+    ) -> None:
         """Accept the five body joint intervals from simulation or LeRobot."""
         if set(limits) != set(JOINTS) - {"gripper"}:
             raise ValueError("Expected the five SO-101 body joints")
         self.limits = {**limits, "gripper": (GRIPPER_CLOSED, GRIPPER_OPEN)}
         self.follower = follower
+        self.max_relative_target = max_relative_target
 
     def _check(self, pose: Pose) -> None:
         for name, (low, high) in self.limits.items():
