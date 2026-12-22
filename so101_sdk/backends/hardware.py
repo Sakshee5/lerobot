@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING
 
 from ..arm import Arm
 from ..measurements import record
-from ..motions import JOINTS
+from ..motions import JOINTS, NEUTRAL, Pose
 from . import Backend
 from .parking import check_gesture_health, powered_session, stationary_ticks
 
@@ -112,12 +112,14 @@ def open_hardware(
     park_ticks: dict[str, int],
     max_relative_target: float | None = None,
     measurements: Path | None = None,
+    neutral: Pose = NEUTRAL,
 ) -> Iterator[Arm]:
     """Open one known follower. Never discover a port or run interactive calibration."""
     validate_hardware(port=port, robot_id=robot_id, max_relative_target=max_relative_target, park_ticks=park_ticks)
 
     limit = None if max_relative_target is None else float(max_relative_target)
     with record(measurements) as trace, _connected(port, robot_id, limit) as (robot, backend):
+        backend.neutral = neutral
         backend.measurements = trace
         with powered_session(robot, backend, park_ticks) as arm:
             yield arm

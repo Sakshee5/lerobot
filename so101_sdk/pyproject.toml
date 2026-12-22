@@ -33,5 +33,5 @@ packages = ["so101_sdk", "so101_sdk.adapter", "so101_sdk.backends", "so101_sdk.l
 package-dir = { so101_sdk = "." }
 
 [tool.setuptools.package-data]
-"so101_sdk.adapter" = ["profiles/so101/laptop.yaml", "profiles/so101/robot.yaml"]
+"so101_sdk.adapter" = ["profiles/so101/laptop.yaml", "profiles/so101/robot.yaml", "profiles/so101/wrist.yaml"]
 "so101_sdk.sim" = ["index.html", "viewer.js", "package*.json"]

@@ -1,12 +1,15 @@
 """Shared time-based gesture playback."""
 
+from dataclasses import replace
+from math import copysign
 from typing import TYPE_CHECKING, Any
 
-from .motions import JOINTS, Pose, frames
+from .motions import JOINTS, Pose, WristAim, frames
 
 if TYPE_CHECKING:
     from .arm import Arm
 
+MOTION_HZ = 56
 _STABLE_TOLERANCE = 1.5
 _RECOVERABLE_ERROR = 2.0
 
@@ -31,13 +34,15 @@ def _tangents(start: Pose, path: list[tuple[float, Pose]], loop: bool) -> list[t
 class Playback:
     """One cancellable trajectory tied to an arm."""
 
-    def __init__(self, arm: "Arm", name: str, args: dict, start: Pose, now: float):
+    def __init__(
+        self, arm: "Arm", name: str, args: dict, start: Pose, now: float, *, wrist: WristAim | None = None
+    ):
         """Build the trajectory starting from measured joint angles."""
         self.arm = arm
         self.name = name
         self.start = start
         self.since = now
-        self.path = frames(name, start, args)
+        self.path = frames(name, start, args, wrist, neutral=arm.backend.neutral)
         self.tangents = _tangents(start, self.path, name == "sway")
         self.duration = sum(seconds for seconds, _ in self.path)
         self.elapsed = self.duration
@@ -60,13 +65,7 @@ class Playback:
         """Cubic Hermite interpolation, with slopes in degrees per second."""
         before = self.path[i - 1][1] if i else self.start
         seconds, after = self.path[i]
-        t = elapsed / seconds
-        u = t * t * (3 - 2 * t)
-        return Pose(*(
-            getattr(before, key) + (getattr(after, key) - getattr(before, key)) * u
-            + seconds * t * (1 - t) * ((1 - t) * v0 - t * v1)
-            for key, v0, v1 in zip(JOINTS, self.tangents[i], self.tangents[i + 1], strict=True)
-        ))
+        return before.blend(after, elapsed / seconds, seconds=seconds, slopes=(self.tangents[i], self.tangents[i + 1]))
 
     def _advance(self, now: float) -> bool:
         """Apply one simulator sample and report completion."""
@@ -98,10 +97,14 @@ class KeyframeMiss(TimeoutError):
 class TrackedPlayback(Playback):
     """Keep each physical keyframe active until the follower reaches it."""
 
-    def __init__(self, arm: "Arm", name: str, args: dict, start: Pose, now: float):
-        super().__init__(arm, name, args, start, now)
+    def __init__(
+        self, arm: "Arm", name: str, args: dict, start: Pose, now: float, *, wrist: WristAim | None = None
+    ):
+        super().__init__(arm, name, args, start, now, wrist=wrist)
         self.index = 0
         self.last_poll = now
+        self.clipped = False
+        self.command = start
         self._begin_segment(now, start)
 
     def _begin_segment(self, now: float, actual: Pose) -> None:
@@ -162,7 +165,8 @@ class TrackedPlayback(Playback):
         # A paused controller must not jump straight to a distant target on resume.
         previous = self.last_poll
         self.last_poll = now
-        self.segment_start += max(0.0, now - previous - 0.1)
+        if not self.arm.simulated:
+            self.segment_start += max(0.0, now - previous - 0.1)
         due = self.segment_start + seconds
         at_end = now + 1e-9 >= due
         error = actual.distance(endpoint)
@@ -176,12 +180,16 @@ class TrackedPlayback(Playback):
         # Scale all axes together before the driver would clip them independently.
         # A model degree of gripper travel is less than one percentage point.
         limit = backend.max_relative_target
+        self.clipped = False
         if limit is not None:
             step = actual.distance(target)
             if step > limit:
                 self.stable_count = 0
-                backend.move(actual.interpolate(target, limit / step))
+                self.clipped = True
+                self.command = actual.interpolate(target, limit / step)
+                backend.move(self.command)
                 return False
+        self.command = target
         backend.move(target)
         if not at_end:
             # The entire hold is already at its endpoint. Count that time once.
@@ -206,3 +214,49 @@ class TrackedPlayback(Playback):
         # extra polls to settle, give the next segment its full duration.
         self._begin_segment(due if previous + 1e-9 < due else now, measured)
         return False
+
+
+class WristLook(TrackedPlayback):
+    """Blend new image bearings into one polled, finite wrist trajectory."""
+
+    def __init__(
+        self, arm: "Arm", name: str, args: dict, start: Pose, now: float, *, wrist: WristAim,
+    ):
+        super().__init__(arm, name, args, start, now, wrist=wrist)
+        self.wrist = wrist
+
+    def _velocity(self, key: str, goal: Pose) -> float:
+        # Derivative of the current Hermite segment with zero terminal velocity.
+        t = (self.last_poll - self.segment_start) / self.duration
+        rate = (getattr(self.path[0][1], key) - getattr(self.start, key)) / self.duration
+        initial = self.tangents[0][JOINTS.index(key)]
+        velocity = (1 - t) * (6 * t * rate + (1 - 3 * t) * initial)
+        next_rate = (getattr(goal, key) - getattr(self.command, key)) / self.duration
+        # Brake on reversals and keep the new curve within its checked endpoints.
+        if velocity * next_rate <= 0:
+            return 0.
+        return copysign(min(abs(velocity), 1.5 * abs(next_rate)), velocity)
+
+    def retarget(self, arguments: dict) -> None:
+        """Use measured pan and flex without ratcheting gravity offsets into held joints."""
+        with self.arm.lock:
+            if self.arm.active is not self:
+                raise ValueError("Inactive wrist motion")
+            if self.wait_since is not None or self.clipped:
+                return
+            backend = self.arm.backend
+            actual = backend.read()
+            # Let existing feedback checks handle a lagging motor or a clipped command.
+            if actual.distance(self.command) > _STABLE_TOLERANCE:
+                return
+            _, target = frames(self.name, actual, arguments, self.wrist)[0]
+            goal = replace(self.command, shoulder_pan=target.shoulder_pan, wrist_flex=target.wrist_flex)
+            if self.path[0][1].distance(goal) < .25:
+                return
+            backend.action(goal)
+            self.arm.check_gesture_health()
+            velocity = tuple(self._velocity(key, goal) for key in JOINTS)
+            self.start = self.command
+            self.path = [(self.duration, goal)]
+            self.tangents = [velocity, (0.,) * len(JOINTS)]
+            self._begin_segment(self.last_poll, actual)

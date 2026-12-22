@@ -1,6 +1,6 @@
 """Instant position feedback with LeRobot's joint names and gripper units."""
 
-from ..motions import NEUTRAL
+from ..motions import NEUTRAL, Pose
 from . import Backend
 
 # Rounded inward from the pinned SO-101 model's revolute limits.
@@ -35,7 +35,8 @@ class Simulation(Backend):
 
     simulated = True
 
-    def __init__(self) -> None:
+    def __init__(self, neutral: Pose = NEUTRAL) -> None:
         """Start at the same neutral pose used by the gesture library."""
         super().__init__(SimulatedFollower(), RANGES)
-        self.move(NEUTRAL)
+        self.neutral = neutral
+        self.move(neutral)

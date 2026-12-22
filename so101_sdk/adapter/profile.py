@@ -8,9 +8,12 @@ import yaml
 
 from ..arm import Arm
 from ..backends.hardware import open_hardware, validate_hardware
+from ..backends.simulation import Simulation
 from ..laptop import Camera, Laptop, Microphone, Speaker
+from ..motions import NEUTRAL, WristAim
 from .arm import ArmProvider
 from .laptop import LaptopProvider
+from .wrist import WristProvider
 
 PROFILES = Path(__file__).parent / "profiles"
 
@@ -25,15 +28,19 @@ def _read(path: Path) -> dict:
     return data
 
 
-def _arm(options: dict, port: int | None, path: Path, measurements: Path | None) -> ArmProvider:
+def _arm(
+    options: dict, port: int | None, path: Path, measurements: Path | None, wrist: WristAim | None = None
+) -> ArmProvider:
+    neutral = wrist.neutral if wrist else NEUTRAL
     if options == {"type": "simulated"}:
         if measurements is not None:
             raise ValueError("Measurements require a physical follower")
-        return ArmProvider(Arm(), port)
+        return ArmProvider(Arm(backend=Simulation(neutral)), port, wrist=wrist)
     if options.get("type") != "lerobot":
         raise ValueError("Expected type: simulated alone or a configured lerobot arm")
-    if options == {"type": "lerobot", "settings": "local"}:
-        path = path.with_suffix(".local.yaml")
+    if set(options) == {"type", "settings"} and options["settings"] in ("local", "robot"):
+        source = path.stem if options["settings"] == "local" else "robot"
+        path = path.with_name(f"{source}.local.yaml")
         local = _read(path)
         if local.keys() != {"arm"}:
             raise ValueError(f"Expected only arm settings in {path}")
@@ -46,7 +53,35 @@ def _arm(options: dict, port: int | None, path: Path, measurements: Path | None)
         validate_hardware(**settings)
     except ValueError as exc:
         raise ValueError(f"{path}: {exc}") from exc
-    return ArmProvider(partial(open_hardware, measurements=measurements, **settings))
+    hardware = partial(open_hardware, measurements=measurements, neutral=neutral, **settings)
+    return ArmProvider(hardware, wrist=wrist)
+
+
+def _wrist(path: Path, options: dict) -> tuple[WristProvider, WristAim]:
+    if options != {"type": "wrist", "settings": "local"}:
+        raise ValueError("Expected a wrist camera with local settings")
+    local = path.with_suffix(".local.yaml")
+    data = _read(local)
+    if data.keys() != {"camera"}:
+        raise ValueError(f"Expected only camera settings in {local}")
+    camera = data["camera"]
+    device = camera.pop("device", None)
+    index = type(device) is int and device >= 0
+    v4l = isinstance(device, str) and re.fullmatch(r"/dev/(video[0-9]+|v4l/by-(id|path)/[^/]+)", device)
+    if not (index or v4l):
+        raise ValueError(f"Specify a camera device index or V4L path in {local}")
+    resolution = camera.pop("resolution", None)
+    if resolution is not None:
+        if (not isinstance(resolution, list) or len(resolution) != 2
+                or not all(type(v) is int and v > 0 for v in resolution)
+                or resolution[0] * resolution[1] * 3 > 32 * 1024 * 1024):
+            raise ValueError(f"Expected a supported [width, height] in {local}")
+        resolution = tuple(resolution)
+    try:
+        aim = WristAim(**camera)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{local}: {exc}") from exc
+    return WristProvider(Camera(device=device, recover=True, resolution=resolution)), aim
 
 
 def _rate(options: dict) -> int:
@@ -62,8 +97,11 @@ def load_profile(profile: str, *, viewer_port: int | None = None, measurements: 
         raise ValueError("Expected so101/<profile>")
     path = PROFILES / f"{profile}.yaml"
     config = _read(path)
+    if config.keys() == {"arm", "camera"}:
+        wrist, aim = _wrist(path, config["camera"])
+        return [_arm(config["arm"], viewer_port, path, measurements, aim), wrist]
     if config.keys() not in ({"arm"}, {"arm", "camera", "microphone", "speaker"}):
-        raise ValueError("Expected arm alone or arm, camera, microphone and speaker settings")
+        raise ValueError("Expected arm alone, arm and wrist camera, or arm with laptop devices")
     arm = _arm(config["arm"], viewer_port, path, measurements)
     if "camera" not in config:
         return [arm]

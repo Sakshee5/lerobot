@@ -8,7 +8,8 @@ from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 from ..arm import Arm
-from ..motions import DROOP, JOINTS, NEUTRAL, Pose, frames
+from ..motions import DROOP, JOINTS, Pose, frames
+from ..playback import MOTION_HZ
 from . import GRIPPER_CLOSED, GRIPPER_OPEN, Backend
 
 if TYPE_CHECKING:
@@ -147,6 +148,7 @@ def _follow(
     best_error = start.distance(target)
     moving = best_error > 0.05
     since = previous = time.monotonic()
+    next_sample = since
     deadline = since + duration + 2
     if startup:
         deadline = min(deadline, since + _STARTUP_TRAVEL_LIMIT)
@@ -172,7 +174,12 @@ def _follow(
             backend.move(goal)
         if progress >= duration:
             break
-        time.sleep(0.02)
+        # Include serial I/O in the period. Never burst through missed samples.
+        next_sample += 1 / MOTION_HZ
+        finished = time.monotonic()
+        if next_sample <= finished:
+            next_sample = finished + 1 / MOTION_HZ
+        time.sleep(next_sample - finished)
 
     actual, wait = _settle(robot, backend, start, target, moving=moving, startup=startup)
     if backend.measurements:
@@ -232,7 +239,7 @@ def powered_session(robot: "SO101Follower", backend: Backend, park_ticks: dict[s
     now = stationary_ticks(robot)
     backend.read()
     park = _park_pose(robot, park_ticks)
-    for target in (NEUTRAL, DROOP, park):
+    for target in (backend.neutral, DROOP, park):
         backend.action(target)
     released = False
     try:
@@ -242,7 +249,7 @@ def powered_session(robot: "SO101Follower", backend: Backend, park_ticks: dict[s
             raise RuntimeError("Could not verify starting targets")
         _check_still(_read_ticks(robot), now)
         bus.enable_torque()
-        _transition(robot, backend, NEUTRAL, "startup_neutral", startup=True)
+        _transition(robot, backend, backend.neutral, "startup_neutral", startup=True)
         arm = Arm(clock=time.monotonic, backend=backend)
         try:
             yield arm

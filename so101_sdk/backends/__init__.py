@@ -41,6 +41,7 @@ class Backend:
         if set(limits) != set(JOINTS) - {"gripper"}:
             raise ValueError("Expected the five SO-101 body joints")
         self.limits = {**limits, "gripper": (GRIPPER_CLOSED, GRIPPER_OPEN)}
+        self.neutral = NEUTRAL
         self.follower = follower
         self.max_relative_target = max_relative_target
         self.measurements: Measurements | None = None
@@ -48,9 +49,9 @@ class Backend:
     def is_neutral(self, pose: Pose) -> bool:
         """The loaded elbow can hold slightly short of the commanded Neutral angle."""
         if self.simulated:
-            return pose.distance(NEUTRAL) <= 1e-8
+            return pose.distance(self.neutral) <= 1e-8
         return all(
-            abs(getattr(pose, key) - getattr(NEUTRAL, key)) <= (1.5 if key == "elbow_flex" else 1.0)
+            abs(getattr(pose, key) - getattr(self.neutral, key)) <= (1.5 if key == "elbow_flex" else 1.0)
             for key in JOINTS
         )
 

@@ -3,5 +3,6 @@
 from .arm import ArmProvider
 from .laptop import LaptopProvider
 from .profile import load_profile
+from .wrist import WristProvider
 
-__all__ = ["ArmProvider", "LaptopProvider", "load_profile"]
+__all__ = ["ArmProvider", "LaptopProvider", "WristProvider", "load_profile"]

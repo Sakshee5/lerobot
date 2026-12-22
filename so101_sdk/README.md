@@ -36,6 +36,8 @@ The `providers` list contains the arm and laptop descriptions. Append `--output 
 - `laptop/` owns the webcam, microphone and speaker. A `Laptop` session opens each device on first use and releases it on exit.
 - `adapter/profile.py` builds providers with `load_profile("so101/laptop")`. `adapter/service.py` serves them over loopback. Clients use `behavior_adapter.connect("so101", config="laptop")`. `adapter/arm.py` and `adapter/laptop.py` translate controller requests into SDK calls. The controller profile chooses the behaviors and their coordination rules.
 
+By default Neutral points the gripper 10° below level. The wrist profile can override the physical roll and tilt for a particular mount. Fixed webcam aiming still uses a level center. The shared `nod` operation snaps the gripper once, holding the measured arm angles and restoring the initial jaw opening. Keep the jaws clear.
+
 ## Shared schemas
 
 Both providers use `behavior_adapter.schemas` for image points, posture, gestures, camera frames and audio. A manifest identifies shared inputs by ID. For example, call `schemas.parameters(operation)` on the `look_at` descriptor to inspect its accepted fields. The service checks shared payloads while the SDK owns gesture trajectories, device access and calibration.
@@ -109,7 +111,9 @@ Stop the controller first with Ctrl+C. Closing the browser leaves the controller
 
 The readings verify joint position only. **The support must be in place and bearing the arm at park.** Encoders cannot detect a missing or displaced support.
 
-Startup and parking share a smooth trajectory with a peak speed of 18 model degrees per second. Above 1.25° of tracking error, the SDK gradually slows all six axes together. It filters speed changes over 100 ms and limits each step to the remaining margin below 2° of error. At 2° it waits for feedback. Error above 5° immediately faults the transition.
+Startup and parking use the same cubic interpolation as Studio gestures, with a peak speed of 18 model degrees per second. The SDK targets 56 updates per second during travel, including time spent reading feedback and writing commands. It skips missed deadlines to avoid bursts of commands.
+
+Above 1.25° of tracking error, the SDK gradually slows all six axes together. It filters speed changes over 100 ms and limits each step to the remaining margin below 2° of error. At 2° it waits for feedback. Error above 5° immediately faults the transition.
 
 Each transition starts with its planned duration plus two seconds to reach the final command. During startup only, each 0.1° reduction in the worst remaining error gives the arm at least two seconds to keep advancing, up to 17 seconds of total travel. Parking keeps its original deadline.
 
@@ -153,6 +157,16 @@ The adapter uses `so101_sdk.backends.hardware.open_hardware(port=..., robot_id=.
 - Poll regularly to send interpolated targets. State reads never advance physical motion. A polling gap longer than 100 ms advances the trajectory by at most 100 ms to avoid a sudden jump on resume. If a limit is configured, each step scales the axes together. A segment gets its planned duration plus two seconds, extended while feedback closes the remaining gap. Physical playback reports elapsed time, which can exceed the simulator duration. Cancellation holds the measured pose. See [Gesture feedback and recovery](#gesture-feedback-and-recovery) for the keyframe checks and fault handling.
 
 Physical motion and stopping are unverified. Before playing gestures on a real arm, verify joint directions, range mapping, timing, feedback and stop behavior on the bench. A software hold requires a working connection.
+
+## Wrist camera
+
+[so101/wrist](adapter/profiles/so101/wrist.yaml) reuses the calibrated follower and park pose in `robot.local.yaml`. Add a Git-ignored `adapter/profiles/so101/wrist.local.yaml` with a `camera` mapping and an explicit `device` (OpenCV index or Linux V4L path). Run `uv run --extra hardware robot check so101/wrist` to validate the profile offline. See the [controller guide](https://github.com/Sakshee5/robot-behavior-controllers/blob/main/docs/so101.md#wrist-camera-on-the-physical-follower) for calibration and startup. **Connecting the wrist controller enables automatic gestures in addition to the startup motion.**
+
+Optional `camera.neutral_roll_deg` (−90 to +90, default 0) and `camera.neutral_down_deg` (0 to 25, default 10) set the wrist profile's physical Neutral for startup, wake, manual returns and greetings. Viewed from behind the arm looking along the gripper, −90 rolls clockwise. The separate `camera.roll_deg` describes the fixed sensor mounting angle for aiming. It does not command a joint or rotate the pixels. Restart the SDK to reload local settings.
+
+The wrist provider exposes `camera.rgb` and `capture_frame` without audio. Its `motion_resource` identifies the arm output that changes the view. On this profile `look_at` and `greet_image` advertise an `eye_in_hand` aiming point and tolerance. The wrist `look_at` handle supports `retarget(point)` while running. Poll continuously and update the same handle only with fresh camera samples. Each destination is bounded relative to measured joints. The arm eases to a stop at the last destination if updates cease. Send `greet_image` only after aligning the face. The SDK snaps twice at the measured bearing and returns to Neutral.
+
+An optional `camera.resolution` pair such as `[1280, 960]` requests a capture size on every open. The wrist camera must deliver a frame at startup. During operation the Linux reader requests MJPEG and reopens the configured device after a failed read or one second of silence. Reopen attempts back off from 0.25 to 4 seconds. Use a stable V4L device link so the reader can find the same camera after reconnection. While waiting, `latest("camera.rgb")` raises `BlockingIOError`. Retry after a short delay. The arm session stays open throughout.
 
 ## Offline tests
 

@@ -16,7 +16,7 @@ from so101_sdk import Arm
 from so101_sdk.adapter import ArmProvider, load_profile
 from so101_sdk.adapter.profile import PROFILES
 from so101_sdk.backends.hardware import open_hardware, read_park
-from so101_sdk.motions import DROOP, JOINTS, NEUTRAL, STAND, frames
+from so101_sdk.motions import DROOP, JOINTS, NEUTRAL, STAND, WristAim, frames
 from so101_sdk.playback import KeyframeMiss, Playback
 
 
@@ -302,6 +302,46 @@ class HardwareTests(unittest.TestCase):
                 return
         self.fail(f"{motion.name} never completed")
 
+    def test_wrist_profile_uses_tracked_motion_from_encoder_feedback(self) -> None:
+        local = self._robot_profile()
+        local.write_text(yaml.safe_dump({"arm": self.options}))
+        local.with_name("wrist.yaml").write_bytes((PROFILES / "so101/wrist.yaml").read_bytes())
+        local.with_name("wrist.local.yaml").write_text("camera: {device: 4}")
+        provider, _ = load_profile("so101/wrist")
+        with provider.open() as session:
+            self.assertFalse(session.arm.simulated)
+            point = {"x": .8, "y": .5, "aspect": 1.5}
+            for _ in range(2):
+                expected = WristAim().correction(session.arm.backend.read(), point)
+                self.finish(session.start("look_at", point))
+                self.assertAlmostEqual(session.arm.backend.read().distance(expected), 0)
+            self.finish(session.start("greet_image", {**point, "x": .5}))
+            self.assertTrue(session.latest("body.posture")[1]["is_neutral"])
+
+    def test_wrist_neutral_applies_at_startup_after_greeting_and_on_wake(self) -> None:
+        local = self._robot_profile()
+        local.write_text(yaml.safe_dump({"arm": self.options}))
+        local.with_name("wrist.yaml").write_bytes((PROFILES / "so101/wrist.yaml").read_bytes())
+        local.with_name("wrist.local.yaml").write_text(
+            "camera: {device: 4, neutral_roll_deg: -90, neutral_down_deg: 15, roll_deg: 90}"
+        )
+        provider, _ = load_profile("so101/wrist")
+        with provider.open() as session:
+            expected = NEUTRAL.offset(0, 0, 0, 5, -90)
+            self.assertEqual(session.arm.backend.read(), expected)
+            self.assertTrue(session.latest("body.posture")[1]["is_neutral"])
+            self.finish(session.start("look_at", {"x": .9, "y": .5, "aspect": 1.5}))
+            self.assertEqual(session.arm.backend.read(), expected.offset(4, 0, 0, 0, 0))
+            self.assertFalse(session.latest("body.posture")[1]["is_neutral"])
+            self.finish(session.start("greet_image", {"x": .5, "y": .5, "aspect": 1.5}))
+            self.assertEqual(session.arm.backend.read(), expected)
+            session.set_rest(True)
+            self.finish(session.start("droop", {}))
+            self.finish(session.start("neutral", {}))
+            self.assertEqual(session.arm.backend.read(), expected)
+            self.assertTrue(session.latest("body.posture")[1]["is_neutral"])
+        self.robot.bus.disable_torque.assert_called_once()
+
     def test_feedback_visits_every_simulated_keyframe_under_one_degree_cap(self) -> None:
         args = {"x": 0.75, "y": 0.4, "aspect": 1.5}
         with open_hardware(**{**self.options, "max_relative_target": 1}) as arm:
@@ -360,10 +400,12 @@ class HardwareTests(unittest.TestCase):
         with open_hardware(**self.options) as arm:
             motion = arm.start("nod")
             self.robot.send_action.side_effect = lambda action: action
-            self.advance(1)
-            self.assertEqual(motion.poll()["status"], "running")
-            self.assertEqual(motion.index, 0)
-            self.robot.send_action.assert_called_with(arm.backend.action(motion.path[0][1]))
+            for _ in range(2):
+                self.assertEqual(self._poll(motion, 1)["status"], "running")
+                self.assertEqual(motion.index, 0)
+                # The first snap target is farther than the configured two-degree step.
+                expected = NEUTRAL.interpolate(motion.path[0][1], 2 / NEUTRAL.distance(motion.path[0][1]))
+                self.robot.send_action.assert_called_with(arm.backend.action(expected))
             self.robot.send_action.side_effect = self.apply_action
             self.finish(motion)
             self.assertEqual(arm.backend.read(), NEUTRAL)
@@ -421,15 +463,19 @@ class HardwareTests(unittest.TestCase):
 
         self.robot.send_action.side_effect = lagging
 
-    def _nod_with_offset(self, arm: Arm, offset: float) -> Playback:
-        motion = arm.start("nod")
-        self._offset_elbow(offset, motion.path[0][1].elbow_flex)
+    def _neutral_with_offset(self, arm: Arm, offset: float) -> Playback:
+        # Exercise a two-degree elbow correction independently of the jaw-only nod.
+        self.position["elbow_flex.pos"] = NEUTRAL.elbow_flex + 2
+        motion = arm.start("neutral")
+        self._offset_elbow(offset, NEUTRAL.elbow_flex)
         return motion
 
-    def test_nod_accepts_stable_measured_offset_only_after_multiple_polls(self) -> None:
+    def test_neutral_accepts_stable_measured_offset_only_after_multiple_polls(self) -> None:
         with open_hardware(**self.options) as arm:
-            motion = self._nod_with_offset(arm, 1.120879)
-            self.advance(0.101)
+            motion = self._neutral_with_offset(arm, 1.120879)
+            for _ in range(7):
+                self._poll(motion, 0.1)
+            self.advance(0.1)
             for _ in range(4):
                 motion.poll()
                 self.assertEqual(motion.index, 0)
@@ -492,8 +538,8 @@ class HardwareTests(unittest.TestCase):
 
     def test_settled_miss_fails_only_that_gesture_and_keeps_parking_available(self) -> None:
         with open_hardware(**self.options) as arm:
-            motion = self._nod_with_offset(arm, 1.7)
-            with self.assertRaisesRegex(KeyframeMiss, "nod at keyframe 1, elbow_flex error 1.70"):
+            motion = self._neutral_with_offset(arm, 1.7)
+            with self.assertRaisesRegex(KeyframeMiss, "neutral at keyframe 1, elbow_flex error 1.70"):
                 self.finish(motion)
             self.assertEqual(motion.status, "failed")
             self.assertIsNone(arm.active)
@@ -506,7 +552,7 @@ class HardwareTests(unittest.TestCase):
 
     def test_unconfirmed_hold_after_small_miss_blocks_motion_and_parking(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "faulted"), open_hardware(**self.options) as arm:
-            motion = self._nod_with_offset(arm, 1.7)
+            motion = self._neutral_with_offset(arm, 1.7)
             self.state["Goal_Position"]["elbow_flex"] += 4
             with self.assertRaisesRegex(RuntimeError, "hold could not be confirmed"):
                 self.finish(motion)
@@ -517,8 +563,9 @@ class HardwareTests(unittest.TestCase):
 
     def test_stationary_elbow_without_progress_is_still_a_stall(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "faulted"), open_hardware(**self.options) as arm:
-            motion = self._nod_with_offset(arm, 2.0)
-            self.advance(0.11)
+            self.position["elbow_flex.pos"] += 2
+            motion = arm.start("neutral")
+            self.robot.send_action.side_effect = lambda action: action
             with self.assertRaisesRegex(TimeoutError, "stalled"):
                 self.finish(motion)
             self.assertTrue(arm.faulted)
@@ -526,8 +573,7 @@ class HardwareTests(unittest.TestCase):
 
     def test_wobbling_near_target_does_not_advance_or_recover(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "faulted"), open_hardware(**self.options) as arm:
-            motion = self._nod_with_offset(arm, 1.2)
-            self.advance(0.11)
+            motion = arm.start("neutral")
 
             def wobble(action: dict) -> dict:
                 self.position.update(action)
@@ -543,7 +589,7 @@ class HardwareTests(unittest.TestCase):
 
     def test_motor_fault_prevents_accepting_a_stable_offset(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "faulted"), open_hardware(**self.options) as arm:
-            motion = self._nod_with_offset(arm, 1.12)
+            motion = self._neutral_with_offset(arm, 1.12)
             self.state["Status"]["elbow_flex"] = 1
             with self.assertRaisesRegex(RuntimeError, "hold could not be confirmed"):
                 self.finish(motion)
@@ -553,7 +599,7 @@ class HardwareTests(unittest.TestCase):
 
     def test_driver_timeout_is_never_a_recoverable_keyframe_miss(self) -> None:
         with self.assertRaisesRegex(RuntimeError, "faulted"), open_hardware(**self.options) as arm:
-            motion = self._nod_with_offset(arm, 1.7)
+            motion = self._neutral_with_offset(arm, 1.7)
             self.robot.get_observation.side_effect = [TimeoutError("bus timeout"), self.position.copy()]
             with self.assertRaisesRegex(TimeoutError, "bus timeout"):
                 motion.poll()

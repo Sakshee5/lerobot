@@ -7,7 +7,8 @@ from time import monotonic
 
 from .backends import Backend
 from .backends.simulation import Simulation
-from .playback import KeyframeMiss, Playback, TrackedPlayback
+from .motions import WristAim
+from .playback import KeyframeMiss, Playback, TrackedPlayback, WristLook
 
 
 class Arm:
@@ -41,6 +42,14 @@ class Arm:
         if self.backend.measurements:
             self.backend.measurements.end(status, error)
 
+    def check_gesture_health(self) -> None:
+        """Block further motions if feedback checks fail before a new destination."""
+        try:
+            self.backend.check_gesture_health()
+        except Exception:
+            self._fault = True
+            raise
+
     def _advance(self) -> None:
         """Advance one sample under the arm lock. Only poll() drives physical motion."""
         motion = self.active
@@ -64,7 +73,7 @@ class Arm:
                 self._finish(motion, "failed", exc)
             raise
 
-    def start(self, name: str, arguments: dict | None = None) -> Playback:
+    def start(self, name: str, arguments: dict | None = None, *, wrist: WristAim | None = None) -> Playback:
         """Check all keyframes against the joint ranges before activating playback."""
         with self.lock:
             if self._fault:
@@ -79,15 +88,13 @@ class Arm:
                 raise ValueError("Unknown operation or invalid arguments")
             start = self.backend.read()
             playback = Playback if self.simulated else TrackedPlayback
-            motion = playback(self, name, arguments or {}, start, self.clock())
+            if wrist and name == "look_at":
+                playback = WristLook
+            motion = playback(self, name, arguments or {}, start, self.clock(), wrist=wrist)
             # Reject the entire path before issuing the first command.
             for _, pose in motion.path:
                 self.backend.action(pose)
-            try:
-                self.backend.check_gesture_health()
-            except Exception:
-                self._fault = True
-                raise
+            self.check_gesture_health()
             if self.backend.measurements:
                 self.backend.measurements.begin(name, None if name == "sway" else motion.duration)
             self.active = motion
