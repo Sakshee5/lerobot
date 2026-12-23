@@ -121,6 +121,7 @@ class Arm:
             if motion:
                 try:
                     self.backend.hold()
+                    self.backend.check_gesture_health(holding=True)
                 except Exception as exc:
                     self._fault = True
                     self._finish(motion, "failed", exc)

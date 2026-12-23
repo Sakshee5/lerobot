@@ -104,7 +104,7 @@ class HardwareTests(unittest.TestCase):
         """Discovery publishes no laptop devices or local settings and sends no commands."""
         self._robot_profile().write_text(yaml.safe_dump({"arm": self.options}))
         provider, = load_profile("so101/robot-base", viewer_port=8766)
-        self.assertEqual(provider.describe(), ArmProvider(Arm()).describe())
+        self.assertEqual(provider.describe(), {**ArmProvider(Arm()).describe(), "close_timeout_s": 90})
         self.driver.SO101Follower.assert_not_called()
         with provider.open() as session:
             self.assertFalse(session.arm.simulated)
@@ -251,7 +251,8 @@ class HardwareTests(unittest.TestCase):
             self.assertEqual(laptop.laptop.camera.device, 1)
             self.assertEqual(laptop.describe()["streams"]["audio.input"]["sample_rate"], 24000)
             self.assertTrue(sim.describe()["visualizations"])
-            self.assertEqual(hardware.describe(), {**sim.describe(), "visualizations": []})
+            self.assertNotIn("close_timeout_s", sim.describe())
+            self.assertEqual(hardware.describe(), {**sim.describe(), "visualizations": [], "close_timeout_s": 90})
             self.driver.SO101Follower.assert_not_called()
             with hardware.open() as session:
                 self.assertFalse(session.arm.simulated)
@@ -342,6 +343,24 @@ class HardwareTests(unittest.TestCase):
             self.assertTrue(session.latest("body.posture")[1]["is_neutral"])
         self.robot.bus.disable_torque.assert_called_once()
 
+    def test_wrist_park_fits_the_advertised_close_timeout(self) -> None:
+        # Neutral and the support both use -90 degrees. Droop rolls to +34 in between.
+        self.options["park_ticks"]["wrist_roll"] = 976
+        self.state["Present_Position"].update(self.options["park_ticks"])
+        local = self._robot_profile()
+        local.write_text(yaml.safe_dump({"arm": self.options}))
+        profile = "robot-with-camera.yaml"
+        local.with_name(profile).write_bytes((PROFILES / "so101" / profile).read_bytes())
+        local.with_name("robot-with-camera.local.yaml").write_text("camera: {device: 4, neutral_roll_deg: -90}")
+        provider, camera = load_profile("so101/robot-with-camera")
+        self.assertNotIn("close_timeout_s", camera.describe())
+        with provider.open():
+            before = self.now
+        elapsed = self.now - before
+        self.assertGreater(elapsed, 20)
+        self.assertLess(elapsed, provider.describe()["close_timeout_s"])
+        self.robot.bus.disable_torque.assert_called_once()
+
     def test_feedback_visits_every_simulated_keyframe_under_one_degree_cap(self) -> None:
         args = {"x": 0.75, "y": 0.4, "aspect": 1.5}
         with open_hardware(**{**self.options, "max_relative_target": 1}) as arm:
@@ -430,7 +449,10 @@ class HardwareTests(unittest.TestCase):
             arm.latest_state()
             self.robot.send_action.assert_not_called()
             self.position["shoulder_pan.pos"] = 12
+            before = self.now
             motion.cancel()
+            self.assertAlmostEqual(self.now - before, 0.1)
+            self.assertEqual(motion.poll()["status"], "cancelled")
             self.robot.send_action.assert_called_once_with(self.position)
             current = arm.start("neutral")
             motion.poll()
@@ -440,6 +462,33 @@ class HardwareTests(unittest.TestCase):
             current.cancel()
             self.assertEqual(self.robot.send_action.call_count, 2)
         self.robot.disconnect.assert_called_once()
+
+    def test_cancel_rejects_a_dropped_hold_and_blocks_handoff(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "faulted"), open_hardware(**self.options) as arm:
+            motion = arm.start("stand")
+            self.state["Goal_Position"]["shoulder_pan"] += 50
+            self.robot.send_action.side_effect = lambda action: action  # Write returns without changing the goal.
+            with self.assertRaisesRegex(RuntimeError, "hold target"):
+                motion.cancel()
+            self.assertTrue(arm.faulted)
+            self.assertEqual(motion.status, "failed")
+            with self.assertRaisesRegex(RuntimeError, "faulted"):
+                arm.start("neutral")
+        self.robot.bus.disable_torque.assert_not_called()
+
+    def test_cancel_rejects_drift_during_hold_verification(self) -> None:
+        with self.assertRaisesRegex(RuntimeError, "faulted"), open_hardware(**self.options) as arm:
+            motion = arm.start("stand")
+
+            def drift(seconds: float) -> None:
+                self.advance(seconds)
+                self.state["Present_Position"]["elbow_flex"] += 1
+
+            self.timer.sleep.side_effect = drift
+            with self.assertRaisesRegex(RuntimeError, "hold target"):
+                motion.cancel()
+            self.assertTrue(arm.faulted)
+        self.robot.bus.disable_torque.assert_not_called()
 
     def test_clipped_target_needs_measured_feedback(self) -> None:
         """Ignore command acknowledgements until the measured pose converges."""
@@ -945,7 +994,16 @@ class HardwareTests(unittest.TestCase):
             self.assertTrue(arm.latest_state()[1]["is_neutral"])
             self.robot.send_action.reset_mock()
             pending = arm.start("spin")
-            self.state["Present_Position"].update(self.options["park_ticks"])
+
+            def follow_command(action: dict) -> dict:
+                # Mirror the fixture's degree calibration and inverted gripper in both raw registers.
+                ticks = {k: round(2000 + action[f"{k}.pos"] * 4095 / 360) for k in JOINTS if k != "gripper"}
+                ticks["gripper"] = round(3500 - 30 * action["gripper.pos"])
+                self.state["Present_Position"].update(ticks)
+                self.state["Goal_Position"].update(ticks)
+                return self.apply_action(action)
+
+            self.robot.send_action.side_effect = follow_command
         self.assertEqual(pending.status, "cancelled")
         commands = [call.args[0] for call in self.robot.send_action.call_args_list]
         fold = frames("droop", NEUTRAL, {})[0][1]

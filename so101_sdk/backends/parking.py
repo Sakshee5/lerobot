@@ -23,6 +23,11 @@ _MAX_LEAD = 2.0
 _RATE_TIME_CONSTANT = 0.1  # seconds
 _STARTUP_TRAVEL_LIMIT = 17.0  # Leave time for settling and preflight in the 20 s open request.
 
+# Three parking segments, each at most 254 degrees (180 + the largest Droop angle).
+# At 18 deg/s and 1.5x cubic peak speed, allow 64 s travel, 12 s total deadline
+# and settling margins, plus time for cancellation, register checks and disconnect.
+PARKING_TIMEOUT_S = 90
+
 
 def _tracking_error(actual: Pose, goal: Pose) -> str:
     joint = max(JOINTS, key=lambda key: abs(getattr(actual, key) - getattr(goal, key)))
@@ -85,7 +90,7 @@ def _verify_settled(
 
 
 def check_gesture_health(robot: "SO101Follower", *, holding: bool = False) -> None:
-    """Check live motor state before accepting an imprecise gesture or recovering a hold."""
+    """Check motor state and verify a requested hold before releasing motion ownership."""
     first = _position_ticks(robot, powered=True)
     if holding:
         _verify_settled(

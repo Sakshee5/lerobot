@@ -7,6 +7,7 @@ from threading import Lock
 from behavior_adapter import schemas
 
 from ..arm import Arm
+from ..backends.parking import PARKING_TIMEOUT_S
 from ..motions import GESTURES, IMAGE_MOTIONS, WristAim
 from ..playback import MOTION_HZ, Playback
 from ..sim import viewer
@@ -107,6 +108,7 @@ class ArmProvider:
             "robot_id": "so101",
             "provider": "arm",
             "rest_control": True,
+            **({} if self.simulated else {"close_timeout_s": PARKING_TIMEOUT_S}),
             "resources": ["arm.motion", "arm.state"],
             "visualizations": views,
             "streams": {

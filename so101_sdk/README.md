@@ -2,7 +2,7 @@
 
 This standalone Python package contains a kinematic SO-101 follower, a read-only browser viewer and a Behavior Controllers adapter. Use an editable install so the viewer can serve local model files and npm modules. Simulation needs no LeRobot import or physical device. An optional SDK backend can drive a calibrated LeRobot follower.
 
-Keep this `lerobot` checkout next to `robot-behavior-controllers`. Follow the [controller setup](https://github.com/Sakshee5/robot-behavior-controllers/blob/main/docs/so101.md) for detector models and voice. The two projects share the independently installable `behavior_adapter` package and communicate over loopback. Each runs in its own environment.
+Keep this `lerobot` checkout next to a folder named `behavior_controllers`. The SDK resolves `../../behavior_controllers/behavior_adapter` relative to `lerobot/so101_sdk`. Run `uv sync --locked --dry-run` there to check the layout without installing packages. Follow the [controller setup](https://github.com/Sakshee5/robot-behavior-controllers/blob/main/docs/so101.md) for detector models and voice. The two projects share the independently installable `behavior_adapter` package and communicate over loopback. Each runs in its own environment.
 
 Open PowerShell in `lerobot/so101_sdk`. The SDK and its adapter share `so101_sdk/.venv`. The first `uv run` installs the SDK and the shared `behavior_adapter` package from the neighboring controller checkout. This development dependency stays out of native library installations. For a [physical follower](#optional-physical-follower), skip simulator setup. For simulation, prepare the viewer once.
 
@@ -17,7 +17,7 @@ Start the simulator service from the same folder.
 uv run robot serve so101/laptop
 ```
 
-Wait for `READY`. In a second terminal in `robot-behavior-controllers`, run `uv run behaviors serve so101/laptop`. Open [Behavior Studio](http://127.0.0.1:8765/) and try Curious. [Explorer](http://127.0.0.1:8765/explorer) shows the complete behavior profile. The laptop session uses the webcam and speaker and sends microphone audio to OpenAI while awake. Stop the controller and then the service with Ctrl+C. The service listens on port 8764. The simulation viewer listens on 8766 while an arm session is open. Pass `--no-viewer` to run headless.
+Wait for `READY`. In a second terminal in `behavior_controllers`, run `uv run behaviors serve so101/laptop`. Open [Behavior Studio](http://127.0.0.1:8765/) and try Curious. [Explorer](http://127.0.0.1:8765/explorer) shows the complete behavior profile. The laptop session uses the webcam and speaker and sends microphone audio to OpenAI while awake. Stop the controller and then the service with Ctrl+C. The service listens on port 8764. The simulation viewer listens on 8766 while an arm session is open. Pass `--no-viewer` to run headless.
 
 ## Inspect the profile offline
 
@@ -27,7 +27,7 @@ From `lerobot/so101_sdk`, run this command to see both providers without startin
 uv run robot check so101/laptop
 ```
 
-The `providers` list contains the arm and laptop descriptions. Append `--output ../../robot-behavior-controllers/profiles/so101/laptop.manifest.json` to refresh the same document for offline Explorer. Live discovery also includes the simulator URL when the viewer is enabled.
+The `providers` list contains the arm and laptop descriptions. Append `--output ../../behavior_controllers/profiles/so101/laptop.manifest.json` to refresh the same document for offline Explorer. Live discovery also includes the simulator URL when the viewer is enabled.
 
 ## Ownership
 
@@ -105,9 +105,9 @@ Run `uv run --extra hardware robot check so101/robot-base` to validate the setti
 
 ### Start and stop Studio
 
-Start `uv run --extra hardware robot serve so101/robot-base`. Wait for `READY`, then run `uv run behaviors serve so101/robot-base` from `robot-behavior-controllers`. **Connecting the controller starts motion.** The unloaded arm can start in any stationary pose within its calibration with torque off. Verify a clear path to Neutral before connecting. The SDK checks the motor status and position mode, validates the shutdown targets, and sends the measured pose as the first target. This first write can already enable torque. The SDK verifies the targets and checks that the arm stayed still before proceeding to Neutral. The servos hold the last target between gestures. The software cannot detect obstacles or self-collisions.
+Start `uv run --extra hardware robot serve so101/robot-base`. Wait for `READY`, then run `uv run behaviors serve so101/robot-base` from `behavior_controllers`. **Connecting the controller starts motion.** The unloaded arm can start in any stationary pose within its calibration with torque off. Verify a clear path to Neutral before connecting. The SDK checks the motor status and position mode, validates the shutdown targets, and sends the measured pose as the first target. This first write can already enable torque. The SDK verifies the targets and checks that the arm stayed still before proceeding to Neutral. The servos hold the last target between gestures. The software cannot detect obstacles or self-collisions.
 
-Stop the controller first with Ctrl+C. Closing the browser leaves the controller running. A normal session close cancels active motion, follows the two Droop keyframes at parking speed and continues to the taught `park_ticks` pose, independent of the startup pose. Before releasing torque the SDK checks five times over at least 0.2 seconds that every joint is within 11 encoder counts of park and within two counts of the initial settling reading. Wait for parking and controller exit before stopping the SDK. The Studio Droop button alone keeps torque on.
+Stop the controller first with Ctrl+C. Closing the browser leaves the controller running. A normal session close cancels active motion, follows the two Droop keyframes at parking speed and continues to the taught `park_ticks` pose, independent of the startup pose. Before releasing torque the SDK checks five times over at least 0.2 seconds that every joint is within 11 encoder counts of park and within two counts of the initial settling reading. The arm provider requests a 90-second close timeout to cover all three parking segments and verification. Wait for parking and controller exit before stopping the SDK. The Studio Droop button alone keeps torque on.
 
 The readings verify joint position only. **The support must be in place and bearing the arm at park.** Encoders cannot detect a missing or displaced support.
 
@@ -124,6 +124,8 @@ After the final command, the SDK looks for five consecutive readings within 1° 
 At the end of a gesture segment the physical arm advances immediately when all six joints are within 1° of the target. For errors up to 1.5°, the SDK also accepts five or more stable readings spanning at least 80 ms. Readings must stay within 0.18° of the first sample, with no gaps over 100 ms. The SDK checks motor status, torque, position mode and calibration before accepting the offset.
 
 The SDK compares consecutive targets joint by joint. An axis with a changed target that starts more than 1.5° away and finishes outside 1° must move at least 0.1° closer. An unchanged joint or one already within tolerance can stay still. A repeated pose, such as the lean in Curious, counts stable readings during the hold and still runs for its full duration.
+
+Cancelling an active gesture requests a hold at the measured pose. Before reporting cancellation the SDK checks the motor state and compares five encoder readings with the goal registers and the first reading, within two counts. A failed check faults the arm and blocks handoff to another gesture.
 
 A stable miss of up to 2° that meets the applicable progress checks fails only the gesture at its deadline if the arm can confirm a hold. The SDK holds the measured position and verifies five raw readings against the hold target and the first reading, within two encoder counts. If those checks pass, the next gesture and normal shutdown remain available. A stall, unstable timeout, larger error, failed motor check, driver failure during playback or unverified hold faults the session and blocks automatic parking. Keep clear and arrange supported recovery in that case.
 

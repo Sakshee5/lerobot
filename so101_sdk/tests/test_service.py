@@ -1,8 +1,13 @@
 """Check provider lifetimes through the standalone transport without real devices."""
 
+import sys
 import unittest
+from pathlib import Path
 from threading import Thread
 from unittest.mock import MagicMock
+
+if sys.version_info >= (3, 11):
+    import tomllib
 
 import numpy as np
 from behavior_adapter import RobotServer, connect
@@ -10,6 +15,19 @@ from behavior_adapter import RobotServer, connect
 from so101_sdk import Arm
 from so101_sdk.adapter import ArmProvider, LaptopProvider
 from so101_sdk.laptop import Laptop
+
+
+class DevelopmentLayoutTests(unittest.TestCase):
+    @unittest.skipUnless(sys.version_info >= (3, 11), "TOML parsing requires Python 3.11")
+    def test_adapter_source_matches_sibling_checkout_and_lock(self) -> None:
+        """An explicitly installed test adapter can otherwise hide a broken uv source."""
+        root = Path(__file__).resolve().parents[1]
+        project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))
+        lock = tomllib.loads((root / "uv.lock").read_text(encoding="utf-8"))
+        source = project["tool"]["uv"]["sources"]["behavior-adapter"]
+        self.assertEqual(source, {"path": "../../behavior_controllers/behavior_adapter", "editable": True})
+        adapter = next(pkg for pkg in lock["package"] if pkg["name"] == "behavior-adapter")
+        self.assertEqual(adapter["source"], {"editable": source["path"]})
 
 
 class ServiceTests(unittest.TestCase):
