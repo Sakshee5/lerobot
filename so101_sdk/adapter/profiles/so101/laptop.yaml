@@ -1,4 +1,4 @@
-# Use so101/robot for a physical follower.
+# Use so101/robot-base for a physical follower.
 arm:
   type: simulated
 

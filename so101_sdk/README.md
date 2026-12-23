@@ -36,7 +36,7 @@ The `providers` list contains the arm and laptop descriptions. Append `--output 
 - `laptop/` owns the webcam, microphone and speaker. A `Laptop` session opens each device on first use and releases it on exit.
 - `adapter/profile.py` builds providers with `load_profile("so101/laptop")`. `adapter/service.py` serves them over loopback. Clients use `behavior_adapter.connect("so101", config="laptop")`. `adapter/arm.py` and `adapter/laptop.py` translate controller requests into SDK calls. The controller profile chooses the behaviors and their coordination rules.
 
-By default Neutral points the gripper 10° below level. The wrist profile can override the physical roll and tilt for a particular mount. Fixed webcam aiming still uses a level center. The shared `nod` operation snaps the gripper once, holding the measured arm angles and restoring the initial jaw opening. Keep the jaws clear.
+By default Neutral points the gripper 10° below level. The `robot-with-camera` profile can override the physical roll and tilt for a particular mount. Fixed webcam aiming still uses a level center. The shared `nod` operation snaps the gripper once, holding the measured arm angles and restoring the initial jaw opening. Keep the jaws clear.
 
 ## Shared schemas
 
@@ -70,7 +70,7 @@ This model visualizes gestures. It does not simulate collisions, loads or motor 
 
 ## Optional physical follower
 
-Use [so101/robot](adapter/profiles/so101/robot.yaml) in both terminals. This profile exposes only the arm. It needs no simulator assets, webcam, audio devices or API key. Use `so101/laptop` in both terminals to return to simulation.
+Use [so101/robot-base](adapter/profiles/so101/robot-base.yaml) in both terminals. This profile exposes only the arm. It needs no simulator assets, webcam, audio devices or API key. Use `so101/laptop` in both terminals to return to simulation.
 
 From `lerobot/so101_sdk`, use Python 3.12 and the hardware extra. [Calibrate the follower](https://huggingface.co/docs/lerobot/main/en/so101#calibrate) with LeRobot first. Substitute your port and chosen ID in the example.
 
@@ -86,7 +86,7 @@ With motor power disconnected, secure the unloaded arm on a fixed cradle that be
 uv run --extra hardware robot read-park --port /dev/ttyACM0 --robot-id desk_arm
 ```
 
-This command checks calibration, position mode, motor status, stability and disabled torque. It only reads the bus. Create the Git-ignored `adapter/profiles/so101/robot.local.yaml` beside `robot.yaml`. Paste the printed `park_ticks` mapping under `arm`, indented two spaces. Keep the same calibration, ID and physical support. Repeat the measurement if any of them change.
+This command checks calibration, position mode, motor status, stability and disabled torque. It only reads the bus. Create the Git-ignored `adapter/profiles/so101/robot-base.local.yaml` beside `robot-base.yaml`. Paste the printed `park_ticks` mapping under `arm`, indented two spaces. Keep the same calibration, ID and physical support. Repeat the measurement if any of them change.
 
 ```yaml
 arm:
@@ -101,11 +101,11 @@ arm:
     gripper: <raw count>
 ```
 
-Run `uv run --extra hardware robot check so101/robot` to validate the settings offline. It does not open the serial port. Machine settings stay out of the manifest.
+Run `uv run --extra hardware robot check so101/robot-base` to validate the settings offline. It does not open the serial port. Machine settings stay out of the manifest.
 
 ### Start and stop Studio
 
-Start `uv run --extra hardware robot serve so101/robot`. Wait for `READY`, then run `uv run behaviors serve so101/robot` from `robot-behavior-controllers`. **Connecting the controller starts motion.** The unloaded arm can start in any stationary pose within its calibration with torque off. Verify a clear path to Neutral before connecting. The SDK checks the motor status and position mode, validates the shutdown targets, and sends the measured pose as the first target. This first write can already enable torque. The SDK verifies the targets and checks that the arm stayed still before proceeding to Neutral. The servos hold the last target between gestures. The software cannot detect obstacles or self-collisions.
+Start `uv run --extra hardware robot serve so101/robot-base`. Wait for `READY`, then run `uv run behaviors serve so101/robot-base` from `robot-behavior-controllers`. **Connecting the controller starts motion.** The unloaded arm can start in any stationary pose within its calibration with torque off. Verify a clear path to Neutral before connecting. The SDK checks the motor status and position mode, validates the shutdown targets, and sends the measured pose as the first target. This first write can already enable torque. The SDK verifies the targets and checks that the arm stayed still before proceeding to Neutral. The servos hold the last target between gestures. The software cannot detect obstacles or self-collisions.
 
 Stop the controller first with Ctrl+C. Closing the browser leaves the controller running. A normal session close cancels active motion, follows the two Droop keyframes at parking speed and continues to the taught `park_ticks` pose, independent of the startup pose. Before releasing torque the SDK checks five times over at least 0.2 seconds that every joint is within 11 encoder counts of park and within two counts of the initial settling reading. Wait for parking and controller exit before stopping the SDK. The Studio Droop button alone keeps torque on.
 
@@ -135,7 +135,7 @@ From `lerobot/so101_sdk`, start the SDK with an output path in an existing direc
 
 ```sh
 mkdir -p build
-uv run --extra hardware robot serve so101/robot --measurements build/motion.jsonl
+uv run --extra hardware robot serve so101/robot-base --measurements build/motion.jsonl
 ```
 
 The SDK opens the file in append mode when the controller opens the arm session, before enabling torque. Use the normal controller command and shutdown sequence above. The trace uses existing feedback and commands, with no additional motor I/O. Each JSON line records one event.
@@ -160,9 +160,9 @@ Physical motion and stopping are unverified. Before playing gestures on a real a
 
 ## Wrist camera
 
-[so101/wrist](adapter/profiles/so101/wrist.yaml) reuses the calibrated follower and park pose in `robot.local.yaml`. Add a Git-ignored `adapter/profiles/so101/wrist.local.yaml` with a `camera` mapping and an explicit `device` (OpenCV index or Linux V4L path). Run `uv run --extra hardware robot check so101/wrist` to validate the profile offline. See the [controller guide](https://github.com/Sakshee5/robot-behavior-controllers/blob/main/docs/so101.md#wrist-camera-on-the-physical-follower) for calibration and startup. **Connecting the wrist controller enables automatic gestures in addition to the startup motion.**
+[so101/robot-with-camera](adapter/profiles/so101/robot-with-camera.yaml) reuses the calibrated follower and park pose in `robot-base.local.yaml`. Add a Git-ignored `adapter/profiles/so101/robot-with-camera.local.yaml` with a `camera` mapping and an explicit `device` (OpenCV index or Linux V4L path). Run `uv run --extra hardware robot check so101/robot-with-camera` to validate the profile offline. See the [controller guide](https://github.com/Sakshee5/robot-behavior-controllers/blob/main/docs/so101.md#wrist-camera-on-the-physical-follower) for calibration and startup. **Connecting the `robot-with-camera` controller enables automatic gestures in addition to the startup motion.**
 
-Optional `camera.neutral_roll_deg` (−90 to +90, default 0) and `camera.neutral_down_deg` (0 to 25, default 10) set the wrist profile's physical Neutral for startup, wake, manual returns and greetings. Viewed from behind the arm looking along the gripper, −90 rolls clockwise. The separate `camera.roll_deg` describes the fixed sensor mounting angle for aiming. It does not command a joint or rotate the pixels. Restart the SDK to reload local settings.
+Optional `camera.neutral_roll_deg` (−90 to +90, default 0) and `camera.neutral_down_deg` (0 to 25, default 10) set the `robot-with-camera` profile's physical Neutral for startup, wake, manual returns and greetings. Viewed from behind the arm looking along the gripper, −90 rolls clockwise. The separate `camera.roll_deg` describes the fixed sensor mounting angle for aiming. It does not command a joint or rotate the pixels. Restart the SDK to reload local settings.
 
 The wrist provider exposes `camera.rgb` and `capture_frame` without audio. Its `motion_resource` identifies the arm output that changes the view. On this profile `look_at` and `greet_image` advertise an `eye_in_hand` aiming point and tolerance. The wrist `look_at` handle supports `retarget(point)` while running. Poll continuously and update the same handle only with fresh camera samples. Each destination is bounded relative to measured joints. The arm eases to a stop at the last destination if updates cease. Send `greet_image` only after aligning the face. The SDK snaps twice at the measured bearing and returns to Neutral.
 

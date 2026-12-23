@@ -84,11 +84,11 @@ class WristTests(unittest.TestCase):
     def test_remote_retarget_is_scoped_to_active_wrist_aim_and_checks_input(self) -> None:
         now = 0.
         arm = Arm(lambda: now)
-        with RobotServer("so101", [ArmProvider(arm, wrist=WristAim())], 0, config="wrist") as host:
+        with RobotServer("so101", [ArmProvider(arm, wrist=WristAim())], 0, config="robot-with-camera") as host:
             worker = Thread(target=host.serve_forever, args=(.01,))
             worker.start()
             try:
-                provider, = connect("so101", host.server_address[1], config="wrist")
+                provider, = connect("so101", host.server_address[1], config="robot-with-camera")
                 with provider.open() as session:
                     handle = session.start("look_at", point(1))
                     now += .14
@@ -189,22 +189,22 @@ class WristTests(unittest.TestCase):
                 patch("so101_sdk.laptop.Camera.open") as camera:
             root = Path(folder) / "so101"
             root.mkdir()
-            (root / "wrist.yaml").write_bytes((PROFILES / "so101/wrist.yaml").read_bytes())
+            (root / "robot-with-camera.yaml").write_bytes((PROFILES / "so101/robot-with-camera.yaml").read_bytes())
             arm = {"port": "private-port", "robot_id": "test-id", "park_ticks": dict.fromkeys(JOINTS, 1234)}
-            (root / "robot.local.yaml").write_text(yaml.safe_dump({"arm": arm}))
-            local = root / "wrist.local.yaml"
-            with self.assertRaisesRegex(ValueError, "wrist.local.yaml"):
-                load_profile("so101/wrist")
+            (root / "robot-base.local.yaml").write_text(yaml.safe_dump({"arm": arm}))
+            local = root / "robot-with-camera.local.yaml"
+            with self.assertRaisesRegex(ValueError, "robot-with-camera.local.yaml"):
+                load_profile("so101/robot-with-camera")
             for settings in ({}, {"device": True}, {"device": -1}, {"device": "http://camera"},
                              {"device": 0, "center_y": 2}, {"device": 1, "hfov_deg": 180},
                              {"device": 1, "neutral_roll_deg": -91}, {"device": 1, "neutral_down_deg": 26},
                              {"device": 1, "resolution": [640, 0]}, {"device": 1, "resolution": "1080p"}):
                 local.write_text(yaml.safe_dump({"camera": settings}))
                 with self.subTest(settings=settings), self.assertRaises(ValueError):
-                    load_profile("so101/wrist")
+                    load_profile("so101/robot-with-camera")
             settings = {"device": "/dev/v4l/by-id/fixture", "center_y": .4, "resolution": [1280, 960]}
             local.write_text(yaml.safe_dump({"camera": settings}))
-            motion, wrist = load_profile("so101/wrist")
+            motion, wrist = load_profile("so101/robot-with-camera")
             self.assertEqual(wrist.camera.device, settings["device"])
             self.assertTrue(wrist.camera.recover)
             self.assertEqual(wrist.camera.resolution, (1280, 960))

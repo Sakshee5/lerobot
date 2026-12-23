@@ -92,9 +92,9 @@ class HardwareTests(unittest.TestCase):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         root = Path(temp.name)
-        path = root / "so101/robot.yaml"
+        path = root / "so101/robot-base.yaml"
         path.parent.mkdir()
-        path.write_bytes((PROFILES / "so101/robot.yaml").read_bytes())
+        path.write_bytes((PROFILES / "so101/robot-base.yaml").read_bytes())
         profiles = patch("so101_sdk.adapter.profile.PROFILES", root)
         profiles.start()
         self.addCleanup(profiles.stop)
@@ -103,7 +103,7 @@ class HardwareTests(unittest.TestCase):
     def test_robot_profile_uses_local_settings_only_on_the_arm(self) -> None:
         """Discovery publishes no laptop devices or local settings and sends no commands."""
         self._robot_profile().write_text(yaml.safe_dump({"arm": self.options}))
-        provider, = load_profile("so101/robot", viewer_port=8766)
+        provider, = load_profile("so101/robot-base", viewer_port=8766)
         self.assertEqual(provider.describe(), ArmProvider(Arm()).describe())
         self.driver.SO101Follower.assert_not_called()
         with provider.open() as session:
@@ -119,7 +119,7 @@ class HardwareTests(unittest.TestCase):
         options = {**self.options, "max_relative_target": None}
         local.write_text(yaml.safe_dump({"arm": options}))
         output = local.with_suffix(".jsonl")
-        provider, = load_profile("so101/robot", measurements=output)
+        provider, = load_profile("so101/robot-base", measurements=output)
         self.assertFalse(output.exists())
         with patch("so101_sdk.measurements.monotonic", side_effect=lambda: self.now), provider.open() as session:
             self.position["shoulder_pan.pos"] = 3
@@ -183,7 +183,7 @@ class HardwareTests(unittest.TestCase):
         options = self.options.copy()
         del options["max_relative_target"]
         local.write_text(yaml.safe_dump({"arm": options}))
-        provider, = load_profile("so101/robot")
+        provider, = load_profile("so101/robot-base")
         with provider.open() as session:
             self.assertIsNone(self.driver.SO101FollowerConfig.call_args.kwargs["max_relative_target"])
             self.assertIsNone(session.arm.backend.max_relative_target)
@@ -227,8 +227,8 @@ class HardwareTests(unittest.TestCase):
     def test_robot_profile_requires_valid_local_settings(self) -> None:
         """Missing or invalid settings must never select simulation or open a driver."""
         local = self._robot_profile()
-        with self.assertRaisesRegex(ValueError, "robot.local.yaml"):
-            load_profile("so101/robot")
+        with self.assertRaisesRegex(ValueError, "robot-base.local.yaml"):
+            load_profile("so101/robot-base")
         for config in (
             {"arm": {"port": "mock-port"}},
             {"arm": {**self.options, "max_relative_target": 0}},
@@ -237,7 +237,7 @@ class HardwareTests(unittest.TestCase):
         ):
             local.write_text(yaml.safe_dump(config))
             with self.subTest(config=config), self.assertRaises(ValueError):
-                load_profile("so101/robot")
+                load_profile("so101/robot-base")
         self.driver.SO101Follower.assert_not_called()
 
     def test_switch_backend_only_in_adapter_profile(self) -> None:
@@ -305,9 +305,9 @@ class HardwareTests(unittest.TestCase):
     def test_wrist_profile_uses_tracked_motion_from_encoder_feedback(self) -> None:
         local = self._robot_profile()
         local.write_text(yaml.safe_dump({"arm": self.options}))
-        local.with_name("wrist.yaml").write_bytes((PROFILES / "so101/wrist.yaml").read_bytes())
-        local.with_name("wrist.local.yaml").write_text("camera: {device: 4}")
-        provider, _ = load_profile("so101/wrist")
+        local.with_name("robot-with-camera.yaml").write_bytes((PROFILES / "so101/robot-with-camera.yaml").read_bytes())
+        local.with_name("robot-with-camera.local.yaml").write_text("camera: {device: 4}")
+        provider, _ = load_profile("so101/robot-with-camera")
         with provider.open() as session:
             self.assertFalse(session.arm.simulated)
             point = {"x": .8, "y": .5, "aspect": 1.5}
@@ -321,11 +321,11 @@ class HardwareTests(unittest.TestCase):
     def test_wrist_neutral_applies_at_startup_after_greeting_and_on_wake(self) -> None:
         local = self._robot_profile()
         local.write_text(yaml.safe_dump({"arm": self.options}))
-        local.with_name("wrist.yaml").write_bytes((PROFILES / "so101/wrist.yaml").read_bytes())
-        local.with_name("wrist.local.yaml").write_text(
+        local.with_name("robot-with-camera.yaml").write_bytes((PROFILES / "so101/robot-with-camera.yaml").read_bytes())
+        local.with_name("robot-with-camera.local.yaml").write_text(
             "camera: {device: 4, neutral_roll_deg: -90, neutral_down_deg: 15, roll_deg: 90}"
         )
-        provider, _ = load_profile("so101/wrist")
+        provider, _ = load_profile("so101/robot-with-camera")
         with provider.open() as session:
             expected = NEUTRAL.offset(0, 0, 0, 5, -90)
             self.assertEqual(session.arm.backend.read(), expected)

@@ -1,7 +1,0 @@
-# Reuse the calibrated follower and its taught park pose from robot.local.yaml.
-arm:
-  type: lerobot
-  settings: robot
-camera:
-  type: wrist
-  settings: local

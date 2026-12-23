@@ -38,8 +38,8 @@ def _arm(
         return ArmProvider(Arm(backend=Simulation(neutral)), port, wrist=wrist)
     if options.get("type") != "lerobot":
         raise ValueError("Expected type: simulated alone or a configured lerobot arm")
-    if set(options) == {"type", "settings"} and options["settings"] in ("local", "robot"):
-        source = path.stem if options["settings"] == "local" else "robot"
+    if set(options) == {"type", "settings"} and options["settings"] in ("local", "robot-base"):
+        source = path.stem if options["settings"] == "local" else options["settings"]
         path = path.with_name(f"{source}.local.yaml")
         local = _read(path)
         if local.keys() != {"arm"}:
