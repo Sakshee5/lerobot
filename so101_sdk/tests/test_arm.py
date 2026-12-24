@@ -10,7 +10,7 @@ from behavior_adapter import schemas
 
 from so101_sdk import Arm
 from so101_sdk.adapter import ArmProvider
-from so101_sdk.motions import DROOP, JOINTS, NEUTRAL, STAND, target
+from so101_sdk.motions import DROOP, JOINTS, LEVEL, NEUTRAL, STAND, target
 from so101_sdk.playback import Playback
 
 MODEL = Path(__file__).resolve().parents[1] / "sim/model/arm.urdf"
@@ -136,9 +136,20 @@ class ArmTests(unittest.TestCase):
         self.assertEqual(idle.poll()["status"], "cancelled")
         self.assertEqual(self.arm.start("nod").poll()["status"], "running")
 
-    def test_neutral_keeps_center_gaze_level(self) -> None:
-        self.assertEqual(NEUTRAL.shoulder_lift + NEUTRAL.elbow_flex + NEUTRAL.wrist_flex, 0)
-        self.assertEqual(target({"x": 0.5, "y": 0.5, "aspect": 1.5}), NEUTRAL)
+    def test_neutral_tilts_down_but_fixed_camera_center_stays_level(self) -> None:
+        self.assertEqual(NEUTRAL.shoulder_lift + NEUTRAL.elbow_flex + NEUTRAL.wrist_flex, 10)
+        self.assertEqual(LEVEL.shoulder_lift + LEVEL.elbow_flex + LEVEL.wrist_flex, 0)
+        self.assertEqual(target({"x": 0.5, "y": 0.5, "aspect": 1.5}), LEVEL)
+        self.assertEqual(self.arm.backend.read(), NEUTRAL)
+
+    def test_nod_snaps_once_and_holds_the_camera_at_any_bearing(self) -> None:
+        for start in (NEUTRAL, replace(STAND, shoulder_pan=-17, wrist_roll=25, gripper=19)):
+            motion = Playback(self.arm, "nod", {}, start, 0)
+            self.assertEqual([p.gripper for _, p in motion.path], [31, 5, start.gripper])
+            for i in range(61):
+                pose, _ = motion.sample(i * motion.duration / 60)
+                self.assertEqual(replace(pose, gripper=start.gripper), start)
+            self.assertEqual(motion.path[-1][1], start)
 
     def test_excited_chomps_at_both_peaks(self) -> None:
         motion = self.arm.start("excited")

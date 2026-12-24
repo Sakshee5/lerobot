@@ -2,16 +2,16 @@
 
 This standalone Python package contains a kinematic SO-101 follower, a read-only browser viewer and a Behavior Controllers adapter. Use an editable install so the viewer can serve local model files and npm modules. Simulation needs no LeRobot import or physical device. An optional SDK backend can drive a calibrated LeRobot follower.
 
-Keep this `lerobot` checkout next to `behavior_controllers`. Follow the [controller setup](https://github.com/Sakshee5/robot-behavior-controllers/blob/main/docs/so101.md) for detector models and voice. The two projects share the independently installable `behavior_adapter` package and communicate over loopback. Each runs in its own environment.
+Keep this `lerobot` checkout next to a folder named `behavior_controllers`. The SDK resolves `../../behavior_controllers/behavior_adapter` relative to `lerobot/so101_sdk`. Run `uv sync --locked --dry-run` there to check the layout without installing packages. Follow the [controller setup](https://github.com/Sakshee5/robot-behavior-controllers/blob/main/docs/so101.md) for detector models and voice. The two projects share the independently installable `behavior_adapter` package and communicate over loopback. Each runs in its own environment.
 
-Open PowerShell in `lerobot/so101_sdk`. The SDK and its adapter share `so101_sdk/.venv`. The first `uv run` installs the SDK and the shared `behavior_adapter` package from the neighboring controller checkout. This development dependency stays out of native library installations. Prepare the simulator once.
+Open PowerShell in `lerobot/so101_sdk`. The SDK and its adapter share `so101_sdk/.venv`. The first `uv run` installs the SDK and the shared `behavior_adapter` package from the neighboring controller checkout. This development dependency stays out of native library installations. For a [physical follower](#optional-physical-follower), skip simulator setup. For simulation, prepare the viewer once.
 
 ```powershell
 uv run python sim/setup_model.py
 npm.cmd --prefix sim ci --ignore-scripts
 ```
 
-Start the service from the same folder whenever you want to run the arm.
+Start the simulator service from the same folder.
 
 ```powershell
 uv run robot serve so101/laptop
@@ -35,6 +35,8 @@ The `providers` list contains the arm and laptop descriptions. Append `--output 
 - `backends/` maps model degrees to LeRobot position actions and observations. `sim/` serves the read-only browser viewer.
 - `laptop/` owns the webcam, microphone and speaker. A `Laptop` session opens each device on first use and releases it on exit.
 - `adapter/profile.py` builds providers with `load_profile("so101/laptop")`. `adapter/service.py` serves them over loopback. Clients use `behavior_adapter.connect("so101", config="laptop")`. `adapter/arm.py` and `adapter/laptop.py` translate controller requests into SDK calls. The controller profile chooses the behaviors and their coordination rules.
+
+By default Neutral points the gripper 10° below level. The `robot-with-camera` profile can override the physical roll and tilt for a particular mount. Fixed webcam aiming still uses a level center. The shared `nod` operation snaps the gripper once, holding the measured arm angles and restoring the initial jaw opening. Keep the jaws clear.
 
 ## Shared schemas
 
@@ -68,42 +70,105 @@ This model visualizes gestures. It does not simulate collisions, loads or motor 
 
 ## Optional physical follower
 
-The [SDK adapter profile](adapter/profiles/so101/laptop.yaml) defaults to `arm: {type: simulated}`. The controller's separate behavior profile stays the same. The adapter reads the SDK profile on startup. Only a physical session imports LeRobot and opens the configured port. The viewer is exclusive to simulation.
+Use [so101/robot-base](adapter/profiles/so101/robot-base.yaml) in both terminals. This profile exposes only the arm. It needs no simulator assets, webcam, audio devices or API key. Use `so101/laptop` in both terminals to return to simulation.
 
-Use the SDK service's Python 3.12 environment with the optional hardware extra and this LeRobot checkout. Validate the profile from `lerobot/so101_sdk` without opening any devices.
+From `lerobot/so101_sdk`, use Python 3.12 and the hardware extra. [Calibrate the follower](https://huggingface.co/docs/lerobot/main/en/so101#calibrate) with LeRobot first. Substitute your port and chosen ID in the example.
 
-```powershell
-uv run --extra hardware robot check so101/laptop
+```sh
+uv run --extra hardware lerobot-calibrate --robot.type=so101_follower --robot.port=/dev/ttyACM0 --robot.id=desk_arm
 ```
 
-Calibrate the follower with LeRobot first, using the ID and port for your device. For example, substitute your values in `uv run --extra hardware lerobot-calibrate --robot.type=so101_follower --robot.port=COM4 --robot.id=desk_arm`. Follow the [SO-101 calibration guide](https://huggingface.co/docs/lerobot/main/en/so101#calibration-video). Use the same LeRobot calibration directory and robot ID when running the SDK.
+### Teach the supported parking pose
 
-For hardware, replace only the `arm` mapping in the SDK profile. Use your actual deployment values. These placeholders deliberately cannot run a robot.
+With motor power disconnected, secure the unloaded arm on a fixed cradle that bears its weight, with clearance for the wrist and opening jaws. Check clearance for startup, gestures and the path through Droop to the support, including cables. Leave the support in place throughout the session. With everyone clear, power the board and read the stationary encoders. Replace the example port and ID with your own.
+
+```sh
+uv run --extra hardware robot read-park --port /dev/ttyACM0 --robot-id desk_arm
+```
+
+This command checks calibration, position mode, motor status, stability and disabled torque. It only reads the bus. Create the Git-ignored `adapter/profiles/so101/robot-base.local.yaml` beside `robot-base.yaml`. Paste the printed `park_ticks` mapping under `arm`, indented two spaces. Keep the same calibration, ID and physical support. Repeat the measurement if any of them change.
 
 ```yaml
 arm:
-  type: lerobot
   port: <serial port>
   robot_id: <LeRobot calibration ID>
-  max_relative_target: <verified numeric limit>
+  park_ticks:
+    shoulder_pan: <raw count>
+    shoulder_lift: <raw count>
+    elbow_flex: <raw count>
+    wrist_flex: <raw count>
+    wrist_roll: <raw count>
+    gripper: <raw count>
 ```
 
-Remove the old `calibration` key if upgrading. The SDK reads the calibration through LeRobot when the session opens. There is no separate ranges file. The five arm joints use LeRobot degrees directly. The gripper converts the model's −10° to 100° jaw interval to LeRobot's 0 to 100 opening scale. Verify joint directions and zero positions before enabling automatic gestures, especially if a previous mapping used offsets or reversed axes.
+Run `uv run --extra hardware robot check so101/robot-base` to validate the settings offline. It does not open the serial port. Machine settings stay out of the manifest.
 
-The offline `check` command validates settings only. Keep the edited hardware profile out of commits. Restore `arm: {type: simulated}` to switch back. The laptop camera and audio configuration stays in place.
+### Start and stop Studio
 
-After bench validation, replace `check` with `serve` and restart. A live session can trigger autonomous gestures, sleep transitions and audio capture. Opening the arm calls LeRobot's `connect(calibrate=False)`, which configures motors and can change torque. Closing the session stops active playback and disconnects. LeRobot disables torque on disconnect by default.
+Start `uv run --extra hardware robot serve so101/robot-base`. Wait for `READY`, then run `uv run behaviors serve so101/robot-base` from `behavior_controllers`. **Connecting the controller starts motion.** The unloaded arm can start in any stationary pose within its calibration with torque off. Verify a clear path to Neutral before connecting. The SDK checks the motor status and position mode, validates the shutdown targets, and sends the measured pose as the first target. This first write can already enable torque. The SDK verifies the targets and checks that the arm stayed still before proceeding to Neutral. The servos hold the last target between gestures. The software cannot detect obstacles or self-collisions.
+
+Stop the controller first with Ctrl+C. Closing the browser leaves the controller running. A normal session close cancels active motion, follows the two Droop keyframes at parking speed and continues to the taught `park_ticks` pose, independent of the startup pose. Before releasing torque the SDK checks five times over at least 0.2 seconds that every joint is within 11 encoder counts of park and within two counts of the initial settling reading. The arm provider requests a 90-second close timeout to cover all three parking segments and verification. Wait for parking and controller exit before stopping the SDK. The Studio Droop button alone keeps torque on.
+
+The readings verify joint position only. **The support must be in place and bearing the arm at park.** Encoders cannot detect a missing or displaced support.
+
+Startup and parking use the same cubic interpolation as Studio gestures, with a peak speed of 18 model degrees per second. The SDK targets 56 updates per second during travel, including time spent reading feedback and writing commands. It skips missed deadlines to avoid bursts of commands.
+
+Above 1.25° of tracking error, the SDK gradually slows all six axes together. It filters speed changes over 100 ms and limits each step to the remaining margin below 2° of error. At 2° it waits for feedback. Error above 5° immediately faults the transition.
+
+Each transition starts with its planned duration plus two seconds to reach the final command. During startup only, each 0.1° reduction in the worst remaining error gives the arm at least two seconds to keep advancing, up to 17 seconds of total travel. Parking keeps its original deadline.
+
+After the final command, the SDK looks for five consecutive readings within 1° on every axis. If the elbow has moved toward Neutral but holds slightly short after two seconds, startup also accepts up to 1.5° of elbow error. All five readings must then meet the Neutral limits and stay within 0.18° of the first sample. The other joints still require 1°. The physical Neutral flag uses those same angular limits. Parking always requires the full 1° check.
+
+### Gesture feedback and recovery
+
+At the end of a gesture segment the physical arm advances immediately when all six joints are within 1° of the target. For errors up to 1.5°, the SDK also accepts five or more stable readings spanning at least 80 ms. Readings must stay within 0.18° of the first sample, with no gaps over 100 ms. The SDK checks motor status, torque, position mode and calibration before accepting the offset.
+
+The SDK compares consecutive targets joint by joint. An axis with a changed target that starts more than 1.5° away and finishes outside 1° must move at least 0.1° closer. An unchanged joint or one already within tolerance can stay still. A repeated pose, such as the lean in Curious, counts stable readings during the hold and still runs for its full duration.
+
+Cancelling an active gesture requests a hold at the measured pose. Before reporting cancellation the SDK checks the motor state and compares five encoder readings with the goal registers and the first reading, within two counts. A failed check faults the arm and blocks handoff to another gesture.
+
+A stable miss of up to 2° that meets the applicable progress checks fails only the gesture at its deadline if the arm can confirm a hold. The SDK holds the measured position and verifies five raw readings against the hold target and the first reading, within two encoder counts. If those checks pass, the next gesture and normal shutdown remain available. A stall, unstable timeout, larger error, failed motor check, driver failure during playback or unverified hold faults the session and blocks automatic parking. Keep clear and arrange supported recovery in that case.
+
+If the arm faults or cannot verify parking, the SDK reports an error and does not intentionally release a suspended arm. **Torque may remain on even after the connection closes.** Keep clear, use the physical stop if necessary, and arrange supported recovery before restarting. Power loss, a broken link or a killed process can prevent parking.
+
+### Measure a physical session
+
+From `lerobot/so101_sdk`, start the SDK with an output path in an existing directory. The following command uses the ignored build directory.
+
+```sh
+mkdir -p build
+uv run --extra hardware robot serve so101/robot-base --measurements build/motion.jsonl
+```
+
+The SDK opens the file in append mode when the controller opens the arm session, before enabling torque. Use the normal controller command and shutdown sequence above. The trace uses existing feedback and commands, with no additional motor I/O. Each JSON line records one event.
+
+- `start` gives the gesture or transition name and its planned duration. Startup, the two shutdown Droop segments and the final move to park have separate records.
+- `read` and `write` include elapsed seconds, follower call time in milliseconds and the six joint angles in model degrees. Writes use the targets LeRobot reports sending. Call times include driver overhead and any retries. They exclude separate status and torque checks.
+- `keyframe` compares the goal with the feedback that satisfied it. `wait_s` counts the extra time between the first poll due at the endpoint and confirmation, including the settling checks for startup and parking.
+- `end` reports completion, cancellation or failure, elapsed and planned seconds, command rate and longest gap, mean read and write times, and peak absolute joint error against the most recent command. A peak during motion differs from the error at a settled keyframe. A completed park move still requires separate raw position verification before torque release.
+
+The SDK flushes the trace after each motion. An invalid output path prevents connection. A write failure during the session disables logging and leaves the motor lifecycle running.
 
 ### Native Python API
 
-The adapter uses `so101_sdk.backends.hardware.open_hardware(port=..., robot_id=..., max_relative_target=...)`. You can also use this context manager independently of Behavior Controller. It yields the same `Arm` API as simulation.
+The adapter uses `so101_sdk.backends.hardware.open_hardware(port=..., robot_id=..., park_ticks=...)`. Pass `measurements=Path("motion.jsonl")` to record a trace. You can also use this context manager independently of Behavior Controller. It yields the same `Arm` API as simulation.
 
 - Supply the port and ID of an already calibrated follower. The SDK checks for six stored calibration entries before connecting and checks the driver's calibration match after connecting.
 - The SDK checks each keyframe against the degree interval from LeRobot's saved encoder endpoints and motor resolution. The simulator's joint limits apply only to simulation. Encoder travel alone cannot establish mechanical clearance.
-- Choose a verified positive `max_relative_target`. LeRobot applies this per command in degrees or gripper percentage points. Speed, torque and collision checks need separate validation.
-- Poll regularly to send interpolated targets. State reads never advance physical motion. Playback checks measured positions at completion, with a one-degree model tolerance and a two-second settling allowance. Cancellation requests a hold at the measured pose. A failed command or timeout blocks further motion until a new hardware session.
+- Omitting `max_relative_target` uses LeRobot’s default (`None`). Gesture targets follow the simulator’s interpolation and timing without a per-command cap. A positive value opts into a limit in degrees or gripper percentage points per command.
+- Poll regularly to send interpolated targets. State reads never advance physical motion. A polling gap longer than 100 ms advances the trajectory by at most 100 ms to avoid a sudden jump on resume. If a limit is configured, each step scales the axes together. A segment gets its planned duration plus two seconds, extended while feedback closes the remaining gap. Physical playback reports elapsed time, which can exceed the simulator duration. Cancellation holds the measured pose. See [Gesture feedback and recovery](#gesture-feedback-and-recovery) for the keyframe checks and fault handling.
 
 Physical motion and stopping are unverified. Before playing gestures on a real arm, verify joint directions, range mapping, timing, feedback and stop behavior on the bench. A software hold requires a working connection.
+
+## Wrist camera
+
+[so101/robot-with-camera](adapter/profiles/so101/robot-with-camera.yaml) reuses the calibrated follower and park pose in `robot-base.local.yaml`. Add a Git-ignored `adapter/profiles/so101/robot-with-camera.local.yaml` with a `camera` mapping and an explicit `device` (OpenCV index or Linux V4L path). Run `uv run --extra hardware robot check so101/robot-with-camera` to validate the profile offline. See the [controller guide](https://github.com/Sakshee5/robot-behavior-controllers/blob/main/docs/so101.md#wrist-camera-on-the-physical-follower) for calibration and startup. **Connecting the `robot-with-camera` controller enables automatic gestures in addition to the startup motion.**
+
+Optional `camera.neutral_roll_deg` (−90 to +90, default 0) and `camera.neutral_down_deg` (0 to 25, default 10) set the `robot-with-camera` profile's physical Neutral for startup, wake, manual returns and greetings. Viewed from behind the arm looking along the gripper, −90 rolls clockwise. The separate `camera.roll_deg` describes the fixed sensor mounting angle for aiming. It does not command a joint or rotate the pixels. Restart the SDK to reload local settings.
+
+The wrist provider exposes `camera.rgb` and `capture_frame` without audio. Its `motion_resource` identifies the arm output that changes the view. On this profile `look_at` and `greet_image` advertise an `eye_in_hand` aiming point and tolerance. The wrist `look_at` handle supports `retarget(point)` while running. Poll continuously and update the same handle only with fresh camera samples. Each destination is bounded relative to measured joints. The arm eases to a stop at the last destination if updates cease. Send `greet_image` only after aligning the face. The SDK snaps twice at the measured bearing and returns to Neutral.
+
+An optional `camera.resolution` pair such as `[1280, 960]` requests a capture size on every open. The wrist camera must deliver a frame at startup. During operation the Linux reader requests MJPEG and reopens the configured device after a failed read or one second of silence. Reopen attempts back off from 0.25 to 4 seconds. Use a stable V4L device link so the reader can find the same camera after reconnection. While waiting, `latest("camera.rgb")` raises `BlockingIOError`. Retry after a short delay. The arm session stays open throughout.
 
 ## Offline tests
 

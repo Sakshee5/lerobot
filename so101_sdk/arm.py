@@ -7,8 +7,8 @@ from time import monotonic
 
 from .backends import Backend
 from .backends.simulation import Simulation
-from .motions import JOINTS, NEUTRAL, Pose
-from .playback import Playback
+from .motions import WristAim
+from .playback import KeyframeMiss, Playback, TrackedPlayback, WristLook
 
 
 class Arm:
@@ -24,6 +24,11 @@ class Arm:
         self.resting = False
         self._fault = False
 
+    @property
+    def faulted(self) -> bool:
+        """A hardware fault or an unconfirmed stop requires manual recovery."""
+        return self._fault
+
     def set_rest(self, enabled: bool) -> None:
         """Stop active playback on entry and restrict motion to rest transitions."""
         with self.lock:
@@ -31,39 +36,44 @@ class Arm:
                 self.stop()
             self.resting = enabled
 
-    def _at(self, pose: Pose, target: Pose) -> bool:
-        tolerance = 1e-8 if self.simulated else 1.0
-        return all(abs(getattr(pose, key) - getattr(target, key)) <= tolerance for key in JOINTS)
+    def _finish(self, motion: Playback, status: str, error: Exception | None = None) -> None:
+        self.active = None
+        motion.status = status
+        if self.backend.measurements:
+            self.backend.measurements.end(status, error)
+
+    def check_gesture_health(self) -> None:
+        """Block further motions if feedback checks fail before a new destination."""
+        try:
+            self.backend.check_gesture_health()
+        except Exception:
+            self._fault = True
+            raise
 
     def _advance(self) -> None:
         """Advance one sample under the arm lock. Only poll() drives physical motion."""
         motion = self.active
         if motion is None:
             return
-        now = self.clock()
-        target, final = motion.sample(now)
         try:
-            if not self.simulated:
-                if final and now > motion.since + motion.duration + 2.0:
-                    raise TimeoutError("Follower did not reach the final pose in time")
-                self.backend.read()  # Reject invalid feedback before sending a target.
-            self.backend.move(target)
-            if final and self._at(self.backend.read(), target):
-                motion.status = "completed"
-                self.active = None
-        except Exception:
-            self.active = None
-            motion.status = "failed"
+            if motion._advance(self.clock()):
+                self._finish(motion, "completed")
+        except Exception as exc:
             self._fault = True
             try:
                 self.backend.hold()
+                if isinstance(exc, KeyframeMiss):
+                    self.backend.check_gesture_health(holding=True)
+                    self._fault = False
             except Exception as hold_error:
                 raise RuntimeError(
                     "Arm motion failed and position hold could not be confirmed"
                 ) from hold_error
+            finally:
+                self._finish(motion, "failed", exc)
             raise
 
-    def start(self, name: str, arguments: dict | None = None) -> Playback:
+    def start(self, name: str, arguments: dict | None = None, *, wrist: WristAim | None = None) -> Playback:
         """Check all keyframes against the joint ranges before activating playback."""
         with self.lock:
             if self._fault:
@@ -77,10 +87,16 @@ class Arm:
             if arguments is not None and not isinstance(arguments, dict):
                 raise ValueError("Unknown operation or invalid arguments")
             start = self.backend.read()
-            motion = Playback(self, name, arguments or {}, start, self.clock())
+            playback = Playback if self.simulated else TrackedPlayback
+            if wrist and name == "look_at":
+                playback = WristLook
+            motion = playback(self, name, arguments or {}, start, self.clock(), wrist=wrist)
             # Reject the entire path before issuing the first command.
             for _, pose in motion.path:
                 self.backend.action(pose)
+            self.check_gesture_health()
+            if self.backend.measurements:
+                self.backend.measurements.begin(name, None if name == "sway" else motion.duration)
             self.active = motion
             return motion
 
@@ -92,7 +108,7 @@ class Arm:
             pose = self.backend.read()
             return self.clock(), {
                 "joints_deg": asdict(pose),
-                "is_neutral": self._at(pose, NEUTRAL),
+                "is_neutral": self.backend.is_neutral(pose),
                 "motion": self.active.name if self.active else None,
             }
 
@@ -101,11 +117,13 @@ class Arm:
         with self.lock:
             if self.simulated:
                 self._advance()
-            if self.active:
-                self.active.status = "cancelled"
-                self.active = None
+            motion = self.active
+            if motion:
                 try:
                     self.backend.hold()
-                except Exception:
+                    self.backend.check_gesture_health(holding=True)
+                except Exception as exc:
                     self._fault = True
+                    self._finish(motion, "failed", exc)
                     raise
+                self._finish(motion, "cancelled")

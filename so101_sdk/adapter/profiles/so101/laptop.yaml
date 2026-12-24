@@ -1,4 +1,4 @@
-# Hardware is opt-in. See the SDK README before changing the arm type.
+# Use so101/robot-base for a physical follower.
 arm:
   type: simulated
 

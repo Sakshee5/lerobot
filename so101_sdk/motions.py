@@ -1,7 +1,7 @@
 """Gesture definitions in the new-calibration URDF's coordinates."""
 
 from dataclasses import dataclass, fields, replace
-from math import atan, degrees, isfinite, radians, tan
+from math import atan, cos, degrees, hypot, isfinite, radians, sin, tan
 
 
 @dataclass(frozen=True)
@@ -16,9 +16,26 @@ class Pose:
     wrist_roll: float = 0
     gripper: float = 14  # URDF degrees, not LeRobot's normalized opening.
 
-    def blend(self, other: "Pose", t: float) -> "Pose":
-        """Interpolate with zero velocity at both ends."""
+    def blend(
+        self, other: "Pose", t: float, *, seconds: float = 1.,
+        slopes: tuple[tuple[float, ...], tuple[float, ...]] | None = None,
+    ) -> "Pose":
+        """Cubic Hermite interpolation, at rest unless endpoint velocities are supplied."""
         u = t * t * (3 - 2 * t)
+        if slopes is None:
+            return self.interpolate(other, u)
+        return Pose(*(
+            getattr(self, key) + (getattr(other, key) - getattr(self, key)) * u
+            + seconds * t * (1 - t) * ((1 - t) * v0 - t * v1)
+            for key, v0, v1 in zip(JOINTS, *slopes, strict=True)
+        ))
+
+    def distance(self, other: "Pose") -> float:
+        """Largest joint error in model degrees."""
+        return max(abs(getattr(self, key) - getattr(other, key)) for key in JOINTS)
+
+    def interpolate(self, other: "Pose", u: float) -> "Pose":
+        """Advance every joint by the same fraction of the remaining travel."""
         return Pose(*(getattr(self, k) + u * (getattr(other, k) - getattr(self, k)) for k in JOINTS))
 
     def offset(self, pan: float, lift: float, elbow: float, flex: float, roll: float) -> "Pose":
@@ -30,7 +47,9 @@ class Pose:
 
 
 JOINTS = tuple(field.name for field in fields(Pose))
-NEUTRAL = Pose()
+# Keep the fixed webcam's optical center independent of the table-facing rest pose.
+LEVEL = Pose()
+NEUTRAL = replace(LEVEL, wrist_flex=LEVEL.wrist_flex + 10)
 STAND = Pose(0, -20, -30, 35, 0, 14)
 DROOP = Pose(-10, -54, 50, 74, 34, 7)
 GESTURES = ("neutral", "stand", "droop", "nod", "curious", "shy", "excited", "spin", "sway")
@@ -55,7 +74,72 @@ def target(args: dict) -> Pose:
     half = tan(radians(35))
     yaw = degrees(atan((2 * x - 1) * half))
     pitch = degrees(atan((2 * y - 1) * half / aspect))
-    return NEUTRAL.offset(yaw, 0, 0, max(-32, min(32, pitch)), 0)
+    return LEVEL.offset(yaw, 0, 0, max(-32, min(32, pitch)), 0)
+
+
+@dataclass(frozen=True)
+class WristAim:
+    """Local calibration for a forward-facing camera fixed to the rolling gripper."""
+
+    tolerance = 0.04
+    greeting_tolerance = 0.10
+    hfov_deg: float = 70
+    roll_deg: float = 0
+    center_x: float = 0.5
+    center_y: float = 0.5
+    neutral_roll_deg: float = 0
+    neutral_down_deg: float = NEUTRAL.wrist_flex - LEVEL.wrist_flex
+
+    def __post_init__(self) -> None:
+        values = vars(self)
+        number(values, "hfov_deg", 20, 140)
+        number(values, "roll_deg", -180, 180)
+        number(values, "neutral_roll_deg", -90, 90)
+        number(values, "neutral_down_deg", 0, 25)
+        for key in ("center_x", "center_y"):
+            number(values, key, 0, 1)
+
+    @property
+    def neutral(self) -> Pose:
+        """Set the physical rest angles independently of the optical mounting offset."""
+        return LEVEL.offset(0, 0, 0, self.neutral_down_deg, self.neutral_roll_deg)
+
+    @staticmethod
+    def check_view(pose: Pose) -> None:
+        if abs(pose.shoulder_pan) > 35 or abs(pose.wrist_flex - LEVEL.wrist_flex) > 25:
+            raise ValueError("Wrist aim outside the viewing range")
+
+    def correction(self, start: Pose, args: dict) -> Pose:
+        """Take one bounded step from measured joints, preserving the reach and jaw."""
+        aspect = number(args, "aspect", 0, float("inf"))
+        if not aspect:
+            raise ValueError("Expected a positive aspect")
+        x = number(args, "x", 0, 1) - self.center_x
+        y = number(args, "y", 0, 1) - self.center_y
+        scale = 2 * tan(radians(self.hfov_deg / 2))
+        x, y = x * scale, y * scale / aspect
+        # Positive wrist roll rotates camera-right toward up in the SO-101 model.
+        roll = radians(start.wrist_roll + self.roll_deg)
+        right = cos(roll) * x + sin(roll) * y
+        down = cos(roll) * y - sin(roll) * x
+
+        def step(error: float) -> float:
+            return max(-4.0, min(4.0, 0.5 * degrees(atan(error))))
+
+        pan, flex = step(right), step(down)
+        # Avoid chasing sub-degree noise on the already centered axis.
+        if abs(pan) < 1 <= abs(flex):
+            pan = 0
+        elif abs(flex) < 1 <= abs(pan):
+            flex = 0
+        pose = start.offset(pan, 0, 0, flex, 0)
+        self.check_view(pose)
+        return pose
+
+
+def _snap(start: Pose) -> list[tuple[float, Pose]]:
+    """Open and close the jaw at the measured arm pose."""
+    return [(0.2, replace(start, gripper=31)), (0.2, replace(start, gripper=5))]
 
 
 def _idle_shift(start: Pose, duration: float) -> list[tuple[float, Pose]]:
@@ -80,7 +164,9 @@ def _idle_shift(start: Pose, duration: float) -> list[tuple[float, Pose]]:
     return path
 
 
-def frames(name: str, start: Pose, args: dict) -> list[tuple[float, Pose]]:
+def frames(
+    name: str, start: Pose, args: dict, wrist: WristAim | None = None, *, neutral: Pose = NEUTRAL,
+) -> list[tuple[float, Pose]]:
     """Return segment durations and target poses relative to the starting posture."""
     if name in GESTURES:
         fields = set()
@@ -95,7 +181,16 @@ def frames(name: str, start: Pose, args: dict) -> list[tuple[float, Pose]]:
     if args.keys() != fields:
         raise ValueError(f"Invalid arguments for {name}")
     if name == "look_at":
+        if wrist:
+            return [(0.28, wrist.correction(start, args))]
         return [(0.32, target(args))]
+    if wrist and name == "greet_image":
+        wrist.check_view(start)
+        x = number(args, "x", 0, 1) - wrist.center_x
+        y = number(args, "y", 0, 1) - wrist.center_y
+        if not number(args, "aspect", 0, float("inf")) or hypot(x, y) > wrist.greeting_tolerance:
+            raise ValueError("Center the face before greeting")
+        return _snap(start) * 2 + [(0.8, neutral)]
     if name == "greet_image":
         face = target(args)
         # Hold the face bearing through both snaps and bow a little on each closure.
@@ -104,7 +199,7 @@ def frames(name: str, start: Pose, args: dict) -> list[tuple[float, Pose]]:
         return [
             (0.50, face), (0.16, ready), (0.16, snap),
             (0.19, replace(ready, wrist_roll=9)), (0.16, replace(snap, wrist_roll=5)),
-            (0.18, face), (0.52, NEUTRAL),
+            (0.18, face), (0.52, neutral),
         ]
     if name == "idle_shift":
         return _idle_shift(start, number(args, "duration_s", 1, 30))
@@ -122,11 +217,7 @@ def frames(name: str, start: Pose, args: dict) -> list[tuple[float, Pose]]:
 
         return [(transition(left), left), (1.2, right), (transition(right), start)] * 3
     if name == "nod":
-        return [
-            (0.10, start.offset(0, -1, -2, -2, 0)),
-            (0.22, start.offset(0, 2, 5, 9, -3)),
-            (0.28, start),
-        ]
+        return _snap(start) + [(0.2, start)]
     if name == "sway":
         return [
             (0.5, start.offset(14, 5, -12, 3, -18)),
@@ -176,4 +267,4 @@ def frames(name: str, start: Pose, args: dict) -> list[tuple[float, Pose]]:
     if name == "stand":
         rise = start.blend(STAND, 0.5)
         return [(0.4, replace(rise, wrist_flex=start.blend(STAND, 0.35).wrist_flex)), (0.4, STAND)]
-    return [(0.8, NEUTRAL)]
+    return [(0.8, neutral)]

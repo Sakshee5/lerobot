@@ -7,8 +7,9 @@ from threading import Lock
 from behavior_adapter import schemas
 
 from ..arm import Arm
-from ..motions import GESTURES, IMAGE_MOTIONS
-from ..playback import Playback
+from ..backends.parking import PARKING_TIMEOUT_S
+from ..motions import GESTURES, IMAGE_MOTIONS, WristAim
+from ..playback import MOTION_HZ, Playback
 from ..sim import viewer
 
 INPUTS = {
@@ -24,9 +25,10 @@ class ArmSession:
     # Hardware playback advances only on explicit polls from its controller.
     background_poll = False
 
-    def __init__(self, arm: Arm):
+    def __init__(self, arm: Arm, wrist: WristAim | None = None):
         """Bind the session to its provider's arm."""
         self.arm = arm
+        self.wrist = wrist
         self.closed = False
 
     def adopt_rest(self) -> bool:
@@ -54,17 +56,22 @@ class ArmSession:
         """Forward a declared operation to the arm."""
         if self.closed or name not in INPUTS:
             raise ValueError("Inactive or unknown operation")
-        return self.arm.start(name, arguments)
+        return self.arm.start(name, arguments, wrist=self.wrist)
 
 
 class ArmProvider:
     """Advertise SO-101 capabilities to Behavior Controller."""
 
-    def __init__(self, arm: Arm | Callable[[], AbstractContextManager[Arm]], port: int | None = None):
+    def __init__(
+        self, arm: Arm | Callable[[], AbstractContextManager[Arm]], port: int | None = None,
+        *, wrist: WristAim | None = None,
+    ):
         """Defer hardware connection until open and reserve the viewer for simulation."""
         self._open_arm = (lambda: nullcontext(arm)) if isinstance(arm, Arm) else arm
-        self.port = port if isinstance(arm, Arm) and arm.simulated else None
+        self.simulated = isinstance(arm, Arm) and arm.simulated
+        self.port = port if self.simulated else None
         self._lock = Lock()
+        self.wrist = wrist
 
     def describe(self) -> dict:
         """Describe motion claims, state streams and the optional viewer."""
@@ -83,21 +90,32 @@ class ArmProvider:
                 }
             ]
         )
+        operations = {
+            name: {"input": schema, "output": schemas.PLAYBACK, "claims": {"arm.motion": "write"}}
+            for name, schema in INPUTS.items()
+        }
+        if self.wrist:
+            operations["look_at"]["retargetable"] = True
+            if not self.simulated:
+                operations["look_at"]["poll_hz"] = MOTION_HZ
+            for name in IMAGE_MOTIONS:
+                operations[name]["eye_in_hand"] = {
+                    "x": self.wrist.center_x, "y": self.wrist.center_y,
+                    "tolerance": self.wrist.greeting_tolerance if name == "greet_image" else self.wrist.tolerance,
+                }
         return {
             "version": 1,
             "robot_id": "so101",
             "provider": "arm",
             "rest_control": True,
+            **({} if self.simulated else {"close_timeout_s": PARKING_TIMEOUT_S}),
             "resources": ["arm.motion", "arm.state"],
             "visualizations": views,
             "streams": {
                 "arm.state": {"output": "so101-state.v1", "role": "state", "claims": {"arm.state": "read"}},
                 "body.posture": {"output": schemas.POSTURE, "claims": {"arm.state": "read"}},
             },
-            "operations": {
-                name: {"input": schema, "output": schemas.PLAYBACK, "claims": {"arm.motion": "write"}}
-                for name, schema in INPUTS.items()
-            },
+            "operations": operations,
         }
 
     @contextmanager
@@ -107,7 +125,7 @@ class ArmProvider:
             raise RuntimeError("Arm already open")
         try:
             with self._open_arm() as arm, viewer(arm, self.port):
-                session = ArmSession(arm)
+                session = ArmSession(arm, self.wrist)
                 try:
                     yield session
                 finally:
